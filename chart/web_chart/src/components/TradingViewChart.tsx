@@ -49,7 +49,7 @@ export const TradingViewChart: React.FC<TradingViewChartProps> = ({
   const volumeSeriesRef = useRef<ISeriesApi<'Histogram'> | null>(null);
 
   // Elliott Wave state & instances
-  const [elliottEnabled, setElliottEnabled] = useState<boolean>(true);
+  const [elliottEnabled, setElliottEnabled] = useState<boolean>(false);
   const [elliottConfig, setElliottConfig] = useState<ElliottEngineConfig>(DEFAULT_ELLIOTT_CONFIG);
   const [analysisResult, setAnalysisResult] = useState<ElliottAnalysisResult | null>(null);
   const [isDebugModalOpen, setIsDebugModalOpen] = useState<boolean>(false);
@@ -58,7 +58,7 @@ export const TradingViewChart: React.FC<TradingViewChartProps> = ({
   const rendererRef = useRef<ElliottWaveRenderer | null>(null);
 
   // Dow Theory state & instances
-  const [dowEnabled, setDowEnabled] = useState<boolean>(true);
+  const [dowEnabled, setDowEnabled] = useState<boolean>(false);
   const [dowConfig, setDowConfig] = useState<DowEngineConfig>(DEFAULT_DOW_CONFIG);
   const [dowResult, setDowResult] = useState<DowAnalysisResult | null>(null);
   const [isDowDebugOpen, setIsDowDebugOpen] = useState<boolean>(false);
@@ -269,6 +269,19 @@ export const TradingViewChart: React.FC<TradingViewChartProps> = ({
       return updated;
     });
   }, []);
+
+  // Broadcast technical engine status changes to UI (e.g. ChartHeader)
+  useEffect(() => {
+    window.dispatchEvent(
+      new CustomEvent('elliott-status-changed', { detail: { enabled: elliottEnabled } })
+    );
+  }, [elliottEnabled]);
+
+  useEffect(() => {
+    window.dispatchEvent(
+      new CustomEvent('dow-status-changed', { detail: { enabled: dowEnabled } })
+    );
+  }, [dowEnabled]);
 
   // Update chart series data when candles prop changes
   // Expose analyzeElliottWaves, toggleElliottWaves, openElliottDebugModal to window for programmatic/Python usage

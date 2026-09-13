@@ -136,7 +136,7 @@
     };
 
     const TOOL_ITEMS = [
-        { id: 'elliott', name: 'Elliott Wave', tooltip: 'Elliott Wave Engine & Detection Suite', hasArrow: true, active: true },
+        { id: 'elliott', name: 'Elliott Wave', tooltip: 'Elliott Wave Engine & Detection Suite', hasArrow: true, active: false },
         { id: 'dow', name: 'Dow Theory', tooltip: 'Dow Theory Price-Structure Analysis Engine', hasArrow: true },
         { id: 'channels', name: 'Gann & Fibonacci', tooltip: 'Gann and Fibonacci Tools', hasArrow: true },
         { id: 'patterns', name: 'Geometric Patterns', tooltip: 'Geometric Shapes & Patterns', hasArrow: true },
@@ -159,7 +159,7 @@
     class SecondarySidebar {
         constructor(options = {}) {
             this.containerId = options.containerId || 'secondary-left-sidebar';
-            this.activeTool = options.activeTool || 'elliott';
+            this.activeTool = options.activeTool || null;
             this.onOpenPage = options.onOpenPage || this.defaultOpenPageHandler.bind(this);
             this.customIcons = options.customIcons || {};
             this.render();

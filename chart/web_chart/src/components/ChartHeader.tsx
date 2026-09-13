@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { HoverData, SymbolMeta } from '../types/chart';
 
 interface ChartHeaderProps {
@@ -16,6 +16,23 @@ export const ChartHeader: React.FC<ChartHeaderProps> = ({
 }) => {
   const [spreadQty, setSpreadQty] = useState('0.0');
   const [showVolLegend, setShowVolLegend] = useState(true);
+  const [dowActive, setDowActive] = useState(false);
+  const [elliottActive, setElliottActive] = useState(false);
+
+  useEffect(() => {
+    const handleDow = (e: any) => {
+      setDowActive(!!e.detail?.enabled);
+    };
+    const handleElliott = (e: any) => {
+      setElliottActive(!!e.detail?.enabled);
+    };
+    window.addEventListener('dow-status-changed', handleDow);
+    window.addEventListener('elliott-status-changed', handleElliott);
+    return () => {
+      window.removeEventListener('dow-status-changed', handleDow);
+      window.removeEventListener('elliott-status-changed', handleElliott);
+    };
+  }, []);
 
   // Active display point is hover data if available, otherwise latest real-time point
   const current = data || latestData;
@@ -105,19 +122,19 @@ export const ChartHeader: React.FC<ChartHeaderProps> = ({
             onClick={() => {
               if (window.toggleDowTheory) window.toggleDowTheory();
             }}
-            style={styles.headerIndicatorBtn}
-            title="Toggle Dow Theory Price Structure"
+            style={dowActive ? styles.headerIndicatorBtnActiveDow : styles.headerIndicatorBtn}
+            title={dowActive ? "Dow Theory Active (Click to mute/disable)" : "Dow Theory Inactive (Click to turn ON)"}
           >
-            🏛️ Dow Theory
+            🏛️ Dow {dowActive ? "ON" : "OFF"}
           </button>
           <button
             onClick={() => {
               if (window.toggleElliottWaves) window.toggleElliottWaves();
             }}
-            style={styles.headerIndicatorBtn}
-            title="Toggle Elliott Wave Engine"
+            style={elliottActive ? styles.headerIndicatorBtnActiveElliott : styles.headerIndicatorBtn}
+            title={elliottActive ? "Elliott Wave Active (Click to mute/disable)" : "Elliott Wave Inactive (Click to turn ON)"}
           >
-            〰️ Elliott Wave
+            〰️ Elliott {elliottActive ? "ON" : "OFF"}
           </button>
         </div>
       </div>
@@ -265,7 +282,35 @@ const styles: { [key: string]: React.CSSProperties } = {
   headerIndicatorBtn: {
     backgroundColor: 'rgba(30, 41, 59, 0.7)',
     border: '1px solid #334155',
-    color: '#e2e8f0',
+    color: '#94a3b8',
+    padding: '4px 10px',
+    borderRadius: 6,
+    fontSize: 11,
+    fontWeight: 700,
+    cursor: 'pointer',
+    display: 'flex',
+    alignItems: 'center',
+    gap: 4,
+    transition: 'all 0.15s ease',
+  },
+  headerIndicatorBtnActiveDow: {
+    backgroundColor: 'rgba(8, 153, 129, 0.25)',
+    border: '1px solid #089981',
+    color: '#26a69a',
+    padding: '4px 10px',
+    borderRadius: 6,
+    fontSize: 11,
+    fontWeight: 700,
+    cursor: 'pointer',
+    display: 'flex',
+    alignItems: 'center',
+    gap: 4,
+    transition: 'all 0.15s ease',
+  },
+  headerIndicatorBtnActiveElliott: {
+    backgroundColor: 'rgba(2, 132, 199, 0.25)',
+    border: '1px solid #0284c7',
+    color: '#38bdf8',
     padding: '4px 10px',
     borderRadius: 6,
     fontSize: 11,

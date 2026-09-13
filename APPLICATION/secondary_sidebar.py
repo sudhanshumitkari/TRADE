@@ -260,7 +260,7 @@ class ElliottWaveSubApplicationPage(QMainWindow):
         self.tool_name = "Elliott Wave Engine"
         self.setWindowTitle("🌊 Trading Suite - Elliott Wave Engine & Detection")
         self.resize(800, 620)
-        self.is_wave_enabled = True
+        self.is_wave_enabled = False
         self.active_degree = "all"
         self.confidence_pct = 70
         self.setStyleSheet("""
@@ -387,6 +387,30 @@ class ElliottWaveSubApplicationPage(QMainWindow):
                 print(f"[Elliott] Error executing JS on web engine: {e}")
         return success
 
+    def sync_status_from_chart(self):
+        """Query live chart to ensure local toggle state matches web engine"""
+        webs = self.get_all_chart_webs()
+        for web in webs:
+            try:
+                if web and hasattr(web, 'page') and web.page():
+                    def cb(res):
+                        if isinstance(res, dict) and "enabled" in res:
+                            self.is_wave_enabled = bool(res["enabled"])
+                            if self.is_wave_enabled:
+                                self.toggle_btn.setText("⚡ Elliott Waves: ACTIVE / ON")
+                                self.toggle_btn.setStyleSheet("background-color: #16A34A; color: white; font-weight: bold; padding: 8px 18px;")
+                            else:
+                                self.toggle_btn.setText("⚪ Elliott Waves: MUTED / OFF")
+                                self.toggle_btn.setStyleSheet("background-color: #334155; color: #94A3B8; font-weight: bold; padding: 8px 18px;")
+                    web.page().runJavaScript("window.getElliottStatus ? window.getElliottStatus() : { enabled: false };", cb)
+                    break
+            except Exception:
+                pass
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.sync_status_from_chart()
+
     def init_ui(self):
         central = QWidget(self)
         self.setCentralWidget(central)
@@ -401,9 +425,9 @@ class ElliottWaveSubApplicationPage(QMainWindow):
         header_row.addWidget(title)
         header_row.addStretch()
 
-        self.toggle_btn = QPushButton("⚡ Elliott Waves: ACTIVE / ON", self)
+        self.toggle_btn = QPushButton("⚪ Elliott Waves: MUTED / OFF", self)
         self.toggle_btn.setObjectName("PrimaryAction")
-        self.toggle_btn.setStyleSheet("background-color: #16A34A; color: white; font-weight: bold; padding: 8px 18px;")
+        self.toggle_btn.setStyleSheet("background-color: #334155; color: #94A3B8; font-weight: bold; padding: 8px 18px;")
         self.toggle_btn.clicked.connect(self.toggle_wave_engine)
         header_row.addWidget(self.toggle_btn)
         layout.addLayout(header_row)
@@ -491,7 +515,7 @@ class ElliottWaveSubApplicationPage(QMainWindow):
         • Wave 4: Typical shallow retracement 38.2% of Wave 3.<br>
         • Wave 5: Equality with Wave 1 or 61.8% extension of Waves 1-3.
         </div>
-        <div style='color: #34D399; margin-top: 8px;'>Status: Active & ready on secondary sidebar.</div>
+        <div style='color: #94A3B8; margin-top: 8px;'>Status: Muted / Inactive until turned ON. Click button above to activate.</div>
         """)
         rules_layout.addWidget(self.log_text)
         layout.addWidget(rules_group)
@@ -554,7 +578,7 @@ class DowTheorySubApplicationPage(QMainWindow):
         self.tool_name = "Dow Theory Engine"
         self.setWindowTitle("🏛️ Trading Suite - Dow Theory Price-Structure & Trend Engine")
         self.resize(820, 680)
-        self.is_dow_enabled = True
+        self.is_dow_enabled = False
         self.pivot_lookback = 3
         self.min_swing_pct = 1.0
         self.volume_period = 20
@@ -690,6 +714,30 @@ class DowTheorySubApplicationPage(QMainWindow):
                 print(f"[Dow] Error executing JS on web engine: {e}")
         return success
 
+    def sync_status_from_chart(self):
+        """Query live chart to ensure local toggle state matches web engine"""
+        webs = self.get_all_chart_webs()
+        for web in webs:
+            try:
+                if web and hasattr(web, 'page') and web.page():
+                    def cb(res):
+                        if isinstance(res, dict) and "enabled" in res:
+                            self.is_dow_enabled = bool(res["enabled"])
+                            if self.is_dow_enabled:
+                                self.toggle_btn.setText("⚡ Dow Theory: ACTIVE / ON")
+                                self.toggle_btn.setStyleSheet("background-color: #089981; color: white; font-weight: bold; padding: 8px 18px;")
+                            else:
+                                self.toggle_btn.setText("⚪ Dow Theory: MUTED / OFF")
+                                self.toggle_btn.setStyleSheet("background-color: #334155; color: #94A3B8; font-weight: bold; padding: 8px 18px;")
+                    web.page().runJavaScript("window.getDowStatus ? window.getDowStatus() : { enabled: false };", cb)
+                    break
+            except Exception:
+                pass
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.sync_status_from_chart()
+
     def init_ui(self):
         central = QWidget(self)
         self.setCentralWidget(central)
@@ -704,9 +752,9 @@ class DowTheorySubApplicationPage(QMainWindow):
         header_row.addWidget(title)
         header_row.addStretch()
 
-        self.toggle_btn = QPushButton("⚡ Dow Theory: ACTIVE / ON", self)
+        self.toggle_btn = QPushButton("⚪ Dow Theory: MUTED / OFF", self)
         self.toggle_btn.setObjectName("PrimaryAction")
-        self.toggle_btn.setStyleSheet("background-color: #089981; color: white; font-weight: bold; padding: 8px 18px;")
+        self.toggle_btn.setStyleSheet("background-color: #334155; color: #94A3B8; font-weight: bold; padding: 8px 18px;")
         self.toggle_btn.clicked.connect(self.toggle_dow_engine)
         header_row.addWidget(self.toggle_btn)
         layout.addLayout(header_row)
@@ -842,7 +890,7 @@ class DowTheorySubApplicationPage(QMainWindow):
         • <b>Distribution:</b> Sideways range at elevated prices, repeated resistance, emerging LHs.<br>
         • <b>Markdown:</b> Confirmed LH + LL sequence with sustained downward momentum.
         </div>
-        <div style='color: #34D399; margin-top: 8px;'>Status: Dow Theory Engine active on secondary sidebar & charts.</div>
+        <div style='color: #94A3B8; margin-top: 8px;'>Status: Muted / Inactive until turned ON. Click button above to activate.</div>
         """)
         rules_layout.addWidget(self.log_text)
         layout.addWidget(rules_group)
@@ -917,7 +965,7 @@ class SecondaryLeftSidebar(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.active_tool = "elliott"
+        self.active_tool = None
         self.buttons = {}
         self.open_pages = {}
         self.setFixedWidth(58)
@@ -974,7 +1022,7 @@ class SecondaryLeftSidebar(QWidget):
 
         # Definitions for toolbar items: (id, name, tooltip, is_separator_after, is_active_by_default)
         tools = [
-            ("elliott", "Elliott Wave", "Elliott Wave Engine & Detection Suite", False, True),
+            ("elliott", "Elliott Wave", "Elliott Wave Engine & Detection Suite", False, False),
             ("dow", "Dow Theory", "Dow Theory Price-Structure Analysis Engine", False, False),
             ("channels", "Gann & Fibonacci", "Gann & Fibonacci Channels", False, False),
             ("patterns", "Geometric Patterns", "Geometric Patterns & Shapes", False, False),
@@ -1039,7 +1087,8 @@ class SecondaryLeftSidebar(QWidget):
 
     def open_application_page(self, tool_id, tool_name):
         """Open or bring to front the application page for the selected tool"""
-        if tool_id in self.open_pages and self.open_pages[tool_id].isVisible():
+        if tool_id in self.open_pages:
+            self.open_pages[tool_id].show()
             self.open_pages[tool_id].raise_()
             self.open_pages[tool_id].activateWindow()
             return

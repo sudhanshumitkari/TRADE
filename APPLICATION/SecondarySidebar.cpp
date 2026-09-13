@@ -92,7 +92,7 @@ void SubApplicationWindow::initUI()
 // SECONDARY LEFT SIDEBAR (ENLARGED 58px)
 // =============================================================================
 SecondarySidebar::SecondarySidebar(QWidget *parent)
-    : QWidget(parent), m_activeTool("elliott")
+    : QWidget(parent), m_activeTool("")
 {
     setFixedWidth(58);
     setObjectName("SecondarySidebar");
@@ -141,7 +141,7 @@ void SecondarySidebar::initUI()
     };
 
     QList<ToolDef> tools = {
-        {"elliott", "Elliott Wave", "Elliott Wave Engine & Detection Suite", false, true,
+        {"elliott", "Elliott Wave", "Elliott Wave Engine & Detection Suite", false, false,
          "<svg viewBox='0 0 24 24' fill='none' stroke='#ffffff' stroke-width='2.2'><polyline points='2,19 6,11 10,16 15,4 19,11 22,7'/><circle cx='2' cy='19' r='1.6' fill='#ffffff'/><circle cx='6' cy='11' r='1.6' fill='#ffffff'/><circle cx='10' cy='16' r='1.6' fill='#ffffff'/><circle cx='15' cy='4' r='1.6' fill='#ffffff'/><circle cx='19' cy='11' r='1.6' fill='#ffffff'/><circle cx='22' cy='7' r='1.6' fill='#ffffff'/></svg>"},
         
         {"dow", "Dow Theory", "Dow Theory Price-Structure Analysis Engine", false, false,
