@@ -2921,6 +2921,7 @@ class MarketFeedUI(QMainWindow):
         else:
             self.api_feed.reconnect()
 
+
     def on_historical_updation_started(self):
         """Disconnect live API and pause all other background software resources during historical data updation"""
         self.logger.info("Historical Data Updation started: Disconnecting live API and pausing other software resources.")
