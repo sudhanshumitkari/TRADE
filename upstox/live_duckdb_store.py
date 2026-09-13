@@ -43,8 +43,9 @@ class LiveDuckDBStore:
         # Connect to DuckDB with resilient locking
         try:
             self.conn = duckdb.connect(self.db_path, read_only=read_only)
-        except duckdb.IOException as e:
-            if "used by another process" in str(e):
+        except Exception as e:
+            err_msg = str(e).lower()
+            if "used by another process" in err_msg or "cannot access the file" in err_msg or "lock" in err_msg:
                 import logging
                 logging.warning(f"DuckDB database {self.db_path} locked. Falling back to read-only or in-memory: {e}")
                 try:

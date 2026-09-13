@@ -10,6 +10,7 @@ Centralized Application Logger for TRADE System
 import os
 import sys
 import logging
+import threading
 import traceback
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
@@ -42,6 +43,15 @@ class QtLogHandler(logging.Handler):
 
     def emit(self, record):
         try:
+            # Check if Qt application is active and bridge exists
+            from PyQt5.QtCore import QCoreApplication
+            if QCoreApplication.instance() is None:
+                return
+
+            bridge = get_qt_bridge()
+            if bridge is None:
+                return
+
             msg = self.format(record)
             exc_text = None
             if record.exc_info:
@@ -56,9 +66,12 @@ class QtLogHandler(logging.Handler):
                 "formatted": msg,
                 "exc_text": exc_text
             }
-            self.bridge.log_emitted.emit(payload)
+            bridge.log_emitted.emit(payload)
         except Exception:
-            self.handleError(record)
+            # Never invoke self.handleError(record) from Qt GUI handler.
+            # When the UI tears down or C++ bridge is deleted, emitting fails normally.
+            # Calling handleError writes to stderr, which triggers an infinite logging cascade.
+            pass
 
 
 class SafeStreamHandler(logging.StreamHandler):
@@ -75,7 +88,8 @@ class SafeStreamHandler(logging.StreamHandler):
                 stream.write(safe_msg + self.terminator)
             self.flush()
         except Exception:
-            self.handleError(record)
+            # Silently pass to avoid cascading errors during stream closure / process shutdown
+            pass
 
 
 class StreamToLogger:
@@ -87,6 +101,7 @@ class StreamToLogger:
         self._buffer = ""
         self.encoding = "utf-8"
         self.errors = "replace"
+        self._local = threading.local()
 
     @property
     def buffer(self):
@@ -109,12 +124,32 @@ class StreamToLogger:
         except Exception:
             pass
 
+        # If interpreter is shutting down or already handling a write on this thread, don't re-log
+        if getattr(sys, 'is_shutting_down', None) and sys.is_shutting_down():
+            return
+        if getattr(self._local, 'in_write', False):
+            return
+
         self._buffer += buf
         while "\n" in self._buffer:
             line, self._buffer = self._buffer.split("\n", 1)
             line = line.strip()
-            if line:
+            if not line:
+                continue
+
+            # Suppress internal logging errors and shutdown unraisable hooks from cascading
+            if "--- Logging error ---" in line or "Logging error" in line:
+                continue
+            if "sys.unraisablehook" in line or "ApiClient.__del__" in line:
+                continue
+
+            self._local.in_write = True
+            try:
                 self.logger.log(self.level, line)
+            except Exception:
+                pass
+            finally:
+                self._local.in_write = False
 
     def flush(self):
         try:
@@ -122,9 +157,23 @@ class StreamToLogger:
                 self.original_stream.flush()
         except Exception:
             pass
-        if self._buffer.strip():
-            self.logger.log(self.level, self._buffer.strip())
+
+        if getattr(sys, 'is_shutting_down', None) and sys.is_shutting_down():
             self._buffer = ""
+            return
+        if getattr(self._local, 'in_write', False):
+            return
+
+        line = self._buffer.strip()
+        self._buffer = ""
+        if line and "--- Logging error ---" not in line and "Logging error" not in line:
+            self._local.in_write = True
+            try:
+                self.logger.log(self.level, line)
+            except Exception:
+                pass
+            finally:
+                self._local.in_write = False
 
     def isatty(self):
         if self.original_stream and hasattr(self.original_stream, "isatty"):

@@ -14,6 +14,17 @@ import copy
 from collections import deque
 import random
 
+# Safe patch for upstox_client.ApiClient.__del__ to prevent [WinError 6] The handle is invalid during Python shutdown on Windows
+def _safe_upstox_api_client_del(self):
+    try:
+        if hasattr(self, 'pool') and self.pool is not None:
+            self.pool.close()
+            self.pool.terminate()
+    except Exception:
+        pass
+if hasattr(upstox_client, "ApiClient"):
+    upstox_client.ApiClient.__del__ = _safe_upstox_api_client_del
+
 # Load environment variables
 base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 env_path = os.path.join(base_dir, "config", ".env")
@@ -321,6 +332,7 @@ class UpstoxMarketFeed:
         self.feed_data = {}
         self.ohlc_data = {}
         self.streamer = None
+        self.active_api_client = None
         self.is_connected = False
         self.is_connecting = False
         self.is_auth_failed = False
@@ -504,6 +516,7 @@ class UpstoxMarketFeed:
             
             # Create API client
             api_client = upstox_client.ApiClient(configuration)
+            self.active_api_client = api_client
             
             # Create streamer with proper authentication
             self.streamer = upstox_client.MarketDataStreamerV3(
@@ -731,7 +744,12 @@ class UpstoxMarketFeed:
         if not self.save_thread_running:
             self._start_save_thread()
 
-        if self.batch_manager:
+        if self.batch_manager is None or self.batch_manager.get_batch_count() == 0:
+            if not SELECTED_INSTRUMENTS:
+                select_instruments()
+            self._initialize_batch_manager()
+
+        if self.batch_manager and self.batch_manager.get_batch_count() > 0:
             first_batch = self.batch_manager.get_batch(0)
             threading.Thread(target=self._connect_batch, args=(first_batch, 0), daemon=True).start()
             
@@ -760,6 +778,15 @@ class UpstoxMarketFeed:
             self.streamer = None
         self.is_connected = False
 
+        if self.active_api_client:
+            try:
+                if hasattr(self.active_api_client, 'pool') and self.active_api_client.pool is not None:
+                    self.active_api_client.pool.close()
+                    self.active_api_client.pool.terminate()
+            except Exception:
+                pass
+            self.active_api_client = None
+
         if not self.save_thread_running:
             self._start_save_thread()
 
@@ -786,6 +813,15 @@ class UpstoxMarketFeed:
                 pass
             self.streamer = None
             self.is_connected = False
+
+        if self.active_api_client:
+            try:
+                if hasattr(self.active_api_client, 'pool') and self.active_api_client.pool is not None:
+                    self.active_api_client.pool.close()
+                    self.active_api_client.pool.terminate()
+            except Exception:
+                pass
+            self.active_api_client = None
         
         self.signals.connection_status.emit("disconnected", "Disconnected by user")
         self.logger.info("Saving all remaining data before shutdown...")
@@ -1256,7 +1292,6 @@ class UpstoxMarketFeed:
         """WebSocket error callback"""
         self.is_connected = False
         error_str = str(error)
-        self.logger.error(f"WebSocket Error: {error_str}")
         
         if "403" in error_str or "Forbidden" in error_str:
             self.is_auth_failed = True
@@ -1270,7 +1305,14 @@ class UpstoxMarketFeed:
             self.is_auth_failed = True
             self.signals.connection_status.emit("error", "Auth Failed (401 Unauthorized - Check Token)")
             self.logger.critical("Authentication failed (401 Unauthorized): Invalid credentials in config/.env.")
+        elif "[Errno 11001]" in error_str or "getaddrinfo failed" in error_str:
+            self.logger.warning(f"WebSocket Network/DNS Error: {error_str}. Auto-reconnect will resume when internet is available.")
+            self.signals.connection_status.emit("error", "Network offline / DNS failed (Retrying...)")
+        elif "Connection to remote host was lost" in error_str or "connection was closed" in error_str.lower():
+            self.logger.warning(f"WebSocket connection dropped: {error_str}. Reconnecting...")
+            self.signals.connection_status.emit("error", "Remote host disconnected (Reconnecting...)")
         else:
+            self.logger.error(f"WebSocket Error: {error_str}")
             self.signals.connection_status.emit("error", f"WebSocket Error: {error_str[:60]}")
     
     def _on_ws_close(self, code=None, reason=None):

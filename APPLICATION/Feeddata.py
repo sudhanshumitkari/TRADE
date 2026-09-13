@@ -608,6 +608,10 @@ class InstrumentSelectionDialog(QDialog):
         return keys
 
 
+# Alias for backward compatibility and external scripts
+InstrumentSelectDialog = InstrumentSelectionDialog
+
+
 class InstrumentsUIEmbeddedWidget(QWidget):
     """Wrapper widget to embed Instruments Automation UI with unified theme"""
     instruments_updated = pyqtSignal()
@@ -1448,6 +1452,7 @@ class MarketFeedUI(QMainWindow):
         
         self.api_feed = UpstoxMarketFeed.get_instance()
         self.signals = self.api_feed.signals
+        self._bg_init_tasks = []
         
         # Build immediate foreground UI for instant window display
         self.init_ui()

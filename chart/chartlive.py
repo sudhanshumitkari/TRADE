@@ -11,7 +11,10 @@ from typing import List, Dict, Optional, Tuple, Any, Union
 os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-gpu-shader-disk-cache --disable-gpu-program-cache")
 
 import pandas as pd
-from PyQt5.QtCore import Qt, QUrl, QTimer, pyqtSignal, QSize, QThread, QMutex, QWaitCondition
+from PyQt5.QtCore import (Qt, QUrl, QTimer, pyqtSignal, QSize, QThread, QMutex, 
+                          QWaitCondition, QCoreApplication)
+QCoreApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
+
 from PyQt5.QtWidgets import (QApplication, QMainWindow, QVBoxLayout, QHBoxLayout, 
                              QWidget, QComboBox, QPushButton, QLabel, QSplitter,
                              QListWidget, QListWidgetItem, QProgressBar, QMessageBox,
