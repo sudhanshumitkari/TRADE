@@ -104,10 +104,10 @@ class TestLiveDuckDBStore(unittest.TestCase):
         self.assertEqual(latest_depth["bids"][0]["price"], 2500.0)
         self.assertEqual(latest_depth["asks"][0]["price"], 2501.0)
 
-    def test_automatic_retention_purge_older_than_yesterday(self):
+    def test_automatic_retention_purge_intraday_only(self):
         """
-        Verify that data is strictly retained for Today (T) and Yesterday (T-1),
-        and any data from 2 days ago (T-2) or older is automatically deleted.
+        Verify that data is strictly retained ONLY for Today (intraday only),
+        and any data from yesterday (T-1) or older is automatically deleted.
         """
         today = datetime.now(IST).replace(hour=10, minute=0, second=0, microsecond=0)
         yesterday = today - timedelta(days=1)
@@ -146,16 +146,41 @@ class TestLiveDuckDBStore(unittest.TestCase):
 
         # Run purge with reference to today
         purge_res = self.store.purge_old_data(today.date())
-        self.assertEqual(purge_res["deleted_chart_rows"], 10)  # 2 days ago + 5 days ago = 10 rows
-        self.assertEqual(purge_res["deleted_depth_rows"], 2)   # 2 days ago + 5 days ago = 2 rows
+        # Yesterday (5) + 2 days ago (5) + 5 days ago (5) = 15 rows deleted
+        self.assertEqual(purge_res["deleted_chart_rows"], 15)
+        # 3 depth rows deleted
+        self.assertEqual(purge_res["deleted_depth_rows"], 3)
 
-        # After purge: verify only today and yesterday remain (10 chart rows, 2 depth rows)
+        # After purge: verify ONLY today remains (5 chart rows, 1 depth row)
         stats_after = self.store.get_database_stats()
-        self.assertEqual(stats_after["total_live_chart_rows"], 10)
-        self.assertEqual(stats_after["total_market_depth_rows"], 2)
+        self.assertEqual(stats_after["total_live_chart_rows"], 5)
+        self.assertEqual(stats_after["total_market_depth_rows"], 1)
         
         retained_dates = set(stats_after["chart_dates_present"])
-        self.assertEqual(retained_dates, {yesterday.date().isoformat(), today.date().isoformat()})
+        self.assertEqual(retained_dates, {today.date().isoformat()})
+
+    def test_batch_insert_multi_instrument_chart_data(self):
+        """Test high-performance batch insertion across multiple instruments"""
+        now = datetime.now(IST)
+        multi_data = {
+            "NSE_EQ|INE002A01018": ("RELIANCE", [
+                {"timestamp": now, "interval": "I1", "open": 2500.0, "high": 2510.0, "low": 2495.0, "close": 2505.0, "volume": 500}
+            ]),
+            "NSE_EQ|INE040A01034": ("HDFCBANK", [
+                {"timestamp": now, "interval": "I1", "open": 1600.0, "high": 1605.0, "low": 1595.0, "close": 1602.0, "volume": 300}
+            ]),
+            "NSE_EQ|INE009A01021": ("INFY", [
+                {"timestamp": now, "interval": "I1", "open": 1800.0, "high": 1810.0, "low": 1795.0, "close": 1808.0, "volume": 450}
+            ])
+        }
+
+        total_inserted = self.store.batch_insert_multi_instrument_chart_data(multi_data)
+        self.assertEqual(total_inserted, 3)
+
+        # Query back INFY
+        df_infy = self.store.query_live_candles("NSE_EQ|INE009A01021", timeframe="1m")
+        self.assertEqual(len(df_infy), 1)
+        self.assertEqual(df_infy.iloc[0]["close"], 1808.0)
 
     def test_sql_timeframe_resampling(self):
         """Test DuckDB-side time_bucket resampling for live candles"""

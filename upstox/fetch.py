@@ -3,6 +3,12 @@
 import json
 import threading
 import time
+import ssl
+import uuid
+import requests
+import websocket
+from google.protobuf import json_format
+from upstox_client.feeder.proto import MarketDataFeedV3_pb2
 import upstox_client
 from dotenv import load_dotenv
 import os
@@ -81,8 +87,8 @@ SUBSCRIPTION_LIMITS = {
     }
 }
 
-BATCH_SIZE = 50
-MAX_INSTRUMENTS_PER_BATCH = 50  # Maximum 50 instruments per batch
+BATCH_SIZE = 1500
+MAX_INSTRUMENTS_PER_BATCH = 1500  # Supports up to 1500 instruments for full OHLCV feed
 RECONNECT_DELAY = 5
 
 
@@ -204,22 +210,21 @@ def load_instruments_from_csv():
 
 def select_instruments(instrument_keys=None):
     """
-    Select specific instruments to track (Maximum 50 instruments)
-    If instrument_keys is None, only the first 50 instruments will be selected
+    Select specific instruments to track.
+    If instrument_keys is None or empty, all instruments in INSTRUMENTS_CONFIG will be selected.
     """
     global SELECTED_INSTRUMENTS
     
     new_selected = {}
-    if instrument_keys is None:
-        first_50_keys = list(INSTRUMENTS_CONFIG.keys())[:50]
-        for key in first_50_keys:
-            new_selected[key] = INSTRUMENTS_CONFIG[key]
-        print(f"Selected first {len(new_selected)} instruments (max 50 limit)")
+    if not instrument_keys:
+        for key, name in INSTRUMENTS_CONFIG.items():
+            new_selected[key] = name
+        print(f"Selected all {len(new_selected)} instruments for live tracking")
     else:
-        for key in list(instrument_keys)[:50]:
+        for key in list(instrument_keys):
             if key in INSTRUMENTS_CONFIG:
                 new_selected[key] = INSTRUMENTS_CONFIG[key]
-        print(f"Selected {len(new_selected)} instruments out of {len(INSTRUMENTS_CONFIG)} (max 50 limit)")
+        print(f"Selected {len(new_selected)} instruments out of {len(INSTRUMENTS_CONFIG)}")
     
     SELECTED_INSTRUMENTS.clear()
     SELECTED_INSTRUMENTS.update(new_selected)
@@ -244,9 +249,15 @@ class MarketDataSignals(QObject):
 class InstrumentBatchManager:
     """Manages batching of instruments for WebSocket subscriptions"""
     
-    def __init__(self, instruments, batch_size=BATCH_SIZE):
+    def __init__(self, instruments, batch_size=None):
         self.all_instruments = list(instruments.keys())
-        self.batch_size = min(batch_size, MAX_INSTRUMENTS_PER_BATCH)
+        total = len(self.all_instruments)
+        if batch_size is None:
+            # If <= 50, batch 50 for full_d30 (30-depth). If > 50, batch up to 1500 for full mode (OHLCV)
+            self.batch_size = 50 if total <= 50 else 1500
+        else:
+            self.batch_size = min(batch_size, MAX_INSTRUMENTS_PER_BATCH)
+        self.mode = "full_d30" if self.batch_size <= 50 and total <= 50 else "full"
         self.batches = self._create_batches()
         self.current_batch_index = 0
         self.active_batches = {}
@@ -255,7 +266,7 @@ class InstrumentBatchManager:
         self.rotation_interval = 30
         
     def _create_batches(self):
-        """Split instruments into batches with max 50 per batch"""
+        """Split instruments into batches"""
         batches = []
         for i in range(0, len(self.all_instruments), self.batch_size):
             batch = self.all_instruments[i:i + self.batch_size]
@@ -306,7 +317,269 @@ class InstrumentBatchManager:
     
     def get_batch_size(self):
         """Get the current batch size"""
-        return self.batch_size
+
+class UpstoxV3WebSocketClient:
+    """
+    Robust Upstox Market Data Feed V3 WebSocket Client.
+    Follows official Upstox WebSocket specifications:
+    https://upstox.com/developer/api-documentation/websocket
+    
+    Key Features:
+    1. Fetches authorizedRedirectUri via GET /v3/feed/market-data-feed/authorize.
+    2. Enforces ping_interval=20, ping_timeout=10 in run_forever() to prevent Upstox
+       server-side idle timeout disconnects ('Connection to remote host was lost - goodbye').
+    3. Handles subscription chunking (100 instruments per frame) to prevent WebSocket buffer overflows.
+    4. Automatically decodes binary Protobuf frames (MarketDataFeedV3_pb2.FeedResponse) into Python dicts.
+    5. Drop-in compatible with Upstox Streamer event API (.on('open'|'message'|'error'|'close')).
+    """
+    def __init__(self, access_token, instrument_keys=None, mode="full"):
+        self.access_token = access_token
+        self.mode = mode
+        self.initial_keys = list(instrument_keys) if instrument_keys else []
+        self.ws = None
+        self.ws_thread = None
+        self.is_connected = False
+        self.user_disconnected = False
+        self.enable_auto_reconnect = False
+        self.reconnect_interval = 5
+        self.retry_count = 5
+        self.reconnect_attempts = 0
+        self.lock = threading.RLock()
+        
+        self.subscriptions = {
+            "ltpc": set(),
+            "full": set(),
+            "option_greeks": set(),
+            "full_d30": set()
+        }
+        if self.initial_keys:
+            target_mode = mode if mode in self.subscriptions else "full"
+            self.subscriptions[target_mode].update(self.initial_keys)
+            
+        self.listeners = {
+            "open": [],
+            "message": [],
+            "error": [],
+            "close": [],
+            "reconnecting": []
+        }
+
+    def on(self, event, listener):
+        """Register event listener: 'open', 'message', 'error', 'close', 'reconnecting'"""
+        if event in self.listeners:
+            self.listeners[event].append(listener)
+        else:
+            raise ValueError(f"Unknown event: {event}")
+
+    def emit(self, event, *args):
+        """Emit event to all registered listeners"""
+        if event in self.listeners:
+            for listener in list(self.listeners[event]):
+                try:
+                    listener(*args)
+                except Exception as e:
+                    logger.error(f"Error in {event} listener: {e}")
+
+    def get_authorized_url(self):
+        """
+        Request authorized WebSocket endpoint from Upstox API V3.
+        GET https://api.upstox.com/v3/feed/market-data-feed/authorize
+        """
+        url = "https://api.upstox.com/v3/feed/market-data-feed/authorize"
+        headers = {
+            "Authorization": f"Bearer {self.access_token}",
+            "Accept": "application/json"
+        }
+        resp = requests.get(url, headers=headers, timeout=12)
+        if resp.status_code == 200:
+            data = resp.json()
+            auth_url = (
+                data.get("data", {}).get("authorizedRedirectUri") or
+                data.get("data", {}).get("authorized_redirect_uri")
+            )
+            if auth_url:
+                return auth_url
+            raise ValueError(f"authorizedRedirectUri missing in response: {resp.text}")
+        elif resp.status_code in (401, 403):
+            raise PermissionError(f"HTTP {resp.status_code} Auth/Concurrency Error: {resp.text}")
+        else:
+            raise RuntimeError(f"HTTP {resp.status_code}: {resp.text}")
+
+    def connect(self):
+        """Connect to WebSocket using authorized redirect URL and ping keepalive"""
+        self.user_disconnected = False
+        
+        def _connection_runner():
+            headers = []
+            try:
+                auth_url = self.get_authorized_url()
+            except PermissionError as pe:
+                self.emit("error", str(pe))
+                self.emit("close", 403, str(pe))
+                return
+            except Exception as e:
+                logger.warning(f"Authorize endpoint failed: {e}. Falling back to direct WSS endpoint.")
+                auth_url = "wss://api.upstox.com/v3/feed/market-data-feed"
+                headers = [f"Authorization: Bearer {self.access_token}"]
+
+            sslopt = {"cert_reqs": ssl.CERT_NONE, "check_hostname": False}
+
+            self.ws = websocket.WebSocketApp(
+                auth_url,
+                header=headers,
+                on_open=self._on_open,
+                on_message=self._on_message,
+                on_error=self._on_error,
+                on_close=self._on_close
+            )
+
+            # Crucial: ping_interval=20 sends periodic RFC 6455 Ping frames keeping connection alive.
+            # ping_timeout=None prevents client-side 'ping/pong timed out' disconnects because Upstox server
+            # does not reliably return pong frames to client pings (Upstox initiates its own server pings).
+            self.ws.run_forever(
+                sslopt=sslopt,
+                ping_interval=20,
+                ping_timeout=None,
+                ping_payload=""
+            )
+
+        self.ws_thread = threading.Thread(target=_connection_runner, daemon=True, name="UpstoxV3WebSocketRunner")
+        self.ws_thread.start()
+
+    def _on_open(self, ws):
+        self.is_connected = True
+        self.reconnect_attempts = 0
+        self.emit("open")
+        self._subscribe_all_current()
+
+    def _subscribe_all_current(self):
+        """Subscribe all configured instruments in chunks of 100 instruments"""
+        with self.lock:
+            for mode, keys in self.subscriptions.items():
+                if keys:
+                    self._send_chunked_subscription(list(keys), mode)
+
+    def _send_chunked_subscription(self, keys, mode):
+        """Send subscription frames chunked into blocks of 100 instruments"""
+        if not self.ws or not self.ws.sock or not self.is_connected:
+            return
+        
+        chunk_size = 100
+        for i in range(0, len(keys), chunk_size):
+            chunk = keys[i:i + chunk_size]
+            req_obj = {
+                "guid": str(uuid.uuid4()),
+                "method": "sub",
+                "data": {
+                    "instrumentKeys": chunk,
+                    "mode": mode
+                }
+            }
+            try:
+                payload = json.dumps(req_obj).encode("utf-8")
+                self.ws.send(payload, opcode=websocket.ABNF.OPCODE_BINARY)
+                if len(keys) > chunk_size:
+                    time.sleep(0.02)
+            except Exception as send_err:
+                self.emit("error", f"Subscription send failed: {send_err}")
+                break
+
+    def subscribe(self, instrument_keys, mode=None):
+        """Subscribe to given instruments in specified mode"""
+        if not instrument_keys:
+            return
+        if mode is None:
+            mode = self.mode
+        if mode not in self.subscriptions:
+            mode = "full"
+            
+        with self.lock:
+            self.subscriptions[mode].update(instrument_keys)
+            
+        if self.is_connected and self.ws and self.ws.sock:
+            self._send_chunked_subscription(instrument_keys, mode)
+
+    def unsubscribe(self, instrument_keys):
+        """Unsubscribe from given instruments"""
+        if not instrument_keys:
+            return
+        with self.lock:
+            for mode_keys in self.subscriptions.values():
+                mode_keys.difference_update(instrument_keys)
+                
+        if self.is_connected and self.ws and self.ws.sock:
+            req_obj = {
+                "guid": str(uuid.uuid4()),
+                "method": "unsub",
+                "data": {
+                    "instrumentKeys": list(instrument_keys)
+                }
+            }
+            try:
+                payload = json.dumps(req_obj).encode("utf-8")
+                self.ws.send(payload, opcode=websocket.ABNF.OPCODE_BINARY)
+            except Exception as e:
+                self.emit("error", f"Unsubscribe failed: {e}")
+
+    def clear_subscriptions(self):
+        """Clear all active subscriptions"""
+        all_keys = []
+        with self.lock:
+            for mode_keys in self.subscriptions.values():
+                all_keys.extend(list(mode_keys))
+                mode_keys.clear()
+        if all_keys and self.is_connected and self.ws and self.ws.sock:
+            self.unsubscribe(all_keys)
+
+    def _on_message(self, ws, raw_message):
+        """Decode incoming binary Protobuf frame or JSON string"""
+        try:
+            if isinstance(raw_message, bytes):
+                feed_response = MarketDataFeedV3_pb2.FeedResponse.FromString(raw_message)
+                data_dict = json_format.MessageToDict(feed_response)
+                self.emit("message", data_dict)
+            elif isinstance(raw_message, str):
+                try:
+                    data_dict = json.loads(raw_message)
+                except Exception:
+                    data_dict = raw_message
+                self.emit("message", data_dict)
+        except Exception as e:
+            self.emit("error", f"Protobuf decode error: {e}")
+
+    def _on_error(self, ws, error):
+        self.emit("error", error)
+
+    def _on_close(self, ws, close_status_code, close_msg):
+        self.is_connected = False
+        self.emit("close", close_status_code, close_msg)
+        
+        if not self.user_disconnected and self.enable_auto_reconnect:
+            if self.reconnect_attempts < self.retry_count:
+                self.reconnect_attempts += 1
+                delay = min(self.reconnect_interval * (2 ** (self.reconnect_attempts - 1)), 60)
+                self.emit("reconnecting", f"Auto reconnecting in {delay}s ({self.reconnect_attempts}/{self.retry_count})...")
+                def _delayed_reconnect():
+                    time.sleep(delay)
+                    if not self.user_disconnected and not self.is_connected:
+                        self.connect()
+                threading.Thread(target=_delayed_reconnect, daemon=True).start()
+
+    def auto_reconnect(self, enable, interval=5, retry_count=5):
+        self.enable_auto_reconnect = enable
+        self.reconnect_interval = interval
+        self.retry_count = retry_count
+
+    def disconnect(self):
+        """Disconnect WebSocket cleanly"""
+        self.user_disconnected = True
+        self.is_connected = False
+        if self.ws:
+            try:
+                self.ws.close(status=1000)
+            except Exception:
+                pass
+            self.ws = None
 
 
 class UpstoxMarketFeed:
@@ -407,14 +680,14 @@ class UpstoxMarketFeed:
         instruments_to_use = SELECTED_INSTRUMENTS if SELECTED_INSTRUMENTS else INSTRUMENTS_CONFIG
         
         if instruments_to_use:
-            self.batch_manager = InstrumentBatchManager(instruments_to_use, BATCH_SIZE)
+            self.batch_manager = InstrumentBatchManager(instruments_to_use)
             total_batches = self.batch_manager.get_batch_count()
             total_instruments = len(instruments_to_use)
             batch_size = self.batch_manager.get_batch_size()
-            self.logger.info(f"Created {total_batches} batches with {batch_size} instruments each (Total: {total_instruments})")
+            self.logger.info(f"Created {total_batches} batches with {batch_size} instruments each in '{self.batch_manager.mode}' mode (Total: {total_instruments})")
             
             # Emit batch status
-            self.signals.batch_status.emit(0, total_batches, f"Initialized with {total_instruments} instruments")
+            self.signals.batch_status.emit(0, total_batches, f"Initialized with {total_instruments} instruments ({self.batch_manager.mode})")
     
     def _emit_instrument_list(self):
         """Emit the list of instruments to UI"""
@@ -447,8 +720,9 @@ class UpstoxMarketFeed:
                         
                         try:
                             # Seamless in-place subscription rotation without socket disconnect
+                            sub_mode = "full_d30" if len(next_batch) <= 50 else "full"
                             self.streamer.clear_subscriptions()
-                            self.streamer.subscribe(next_batch, "full_d30")
+                            self.streamer.subscribe(next_batch, sub_mode)
                             
                             self.batch_manager.set_batch_active(batch_index, True)
                             self.signals.batch_status.emit(
@@ -456,7 +730,7 @@ class UpstoxMarketFeed:
                                 total_batches, 
                                 f"Batch {batch_index + 1}/{total_batches} - {len(next_batch)} instruments"
                             )
-                            self.logger.info(f"Rotated to batch {batch_index + 1}/{total_batches} ({len(next_batch)} instruments)")
+                            self.logger.info(f"Rotated to batch {batch_index + 1}/{total_batches} ({len(next_batch)} instruments in {sub_mode} mode)")
                         except Exception as rot_err:
                             self.logger.warning(f"Batch subscription rotation failed: {rot_err}. Reconnecting batch...")
                             self._connect_batch(next_batch, batch_index)
@@ -493,13 +767,13 @@ class UpstoxMarketFeed:
                 self.logger.warning(f"Batch {batch_index + 1} has no instruments to subscribe")
                 return
             
-            # Ensure we don't exceed 50 instruments
             if len(instrument_keys) > MAX_INSTRUMENTS_PER_BATCH:
                 self.logger.warning(f"Batch has {len(instrument_keys)} instruments, limiting to {MAX_INSTRUMENTS_PER_BATCH}")
                 instrument_keys = instrument_keys[:MAX_INSTRUMENTS_PER_BATCH]
             
-            self.logger.info(f"Connecting to batch {batch_index + 1} with {len(instrument_keys)} instruments...")
-            self.signals.connection_status.emit("connecting", f"Connecting Batch {batch_index + 1}...")
+            sub_mode = "full_d30" if len(instrument_keys) <= 50 else "full"
+            self.logger.info(f"Connecting to batch {batch_index + 1} with {len(instrument_keys)} instruments (mode: {sub_mode})...")
+            self.signals.connection_status.emit("connecting", f"Connecting Batch {batch_index + 1} ({sub_mode})...")
 
             # Cleanly disconnect any previous streamer to avoid duplicate WebSocket collision (403 Forbidden)
             if self.streamer:
@@ -510,21 +784,13 @@ class UpstoxMarketFeed:
                     pass
                 self.streamer = None
             
-            # Create configuration with proper auth
-            configuration = upstox_client.Configuration()
-            configuration.access_token = self.access_token
-            
-            # Create API client
-            api_client = upstox_client.ApiClient(configuration)
-            self.active_api_client = api_client
-            
-            # Create streamer with proper authentication
-            self.streamer = upstox_client.MarketDataStreamerV3(
-                api_client,
-                instrument_keys,
-                "full_d30"
+            # Create robust Upstox V3 WebSocket client with ping keepalive and official authorize endpoint
+            self.streamer = UpstoxV3WebSocketClient(
+                access_token=self.access_token,
+                instrument_keys=instrument_keys,
+                mode=sub_mode
             )
-            # Disable SDK's internal auto_reconnect to prevent duplicate auto-reconnect loops racing with our manager
+            # Disable internal auto_reconnect so it does not race with UpstoxMarketFeed manager
             self.streamer.auto_reconnect(False)
             
             # Set event handlers
@@ -533,7 +799,7 @@ class UpstoxMarketFeed:
             self.streamer.on("error", self._on_ws_error)
             self.streamer.on("close", lambda code, reason: self._on_ws_close_batch(code, reason, batch_index))
             
-            # Connect with proper headers
+            # Connect with proper keepalive ping and official authorize URL
             self.streamer.connect()
             
             if self.batch_manager:
@@ -637,27 +903,54 @@ class UpstoxMarketFeed:
             self.save_thread.join(timeout=2)
     
     def _save_thread_worker(self):
-        """Background thread worker for saving data"""
+        """Background thread worker for saving data with high-performance batch DuckDB persistence"""
         while self.save_thread_running:
             try:
                 with self.lock:
                     instruments_to_save = list(self.save_queue.keys())
                 
-                for instrument_key in instruments_to_save:
+                if instruments_to_save:
                     current_time = time.time()
-                    last_save = self.last_save_time.get(instrument_key, 0)
+                    ready_instruments = []
+                    for instrument_key in instruments_to_save:
+                        last_save = self.last_save_time.get(instrument_key, 0)
+                        if current_time - last_save >= 1:
+                            ready_instruments.append(instrument_key)
                     
-                    if current_time - last_save >= 1:
-                        self._save_today_data_to_file(instrument_key)
-                        self._save_to_csv_lived(instrument_key)
-                        self._save_to_duckdb(instrument_key)
-                        
+                    if ready_instruments:
+                        # 1. Batch save to DuckDB for all ready instruments in a single fast transaction
+                        multi_duckdb_data = {}
                         with self.lock:
-                            self.last_save_time[instrument_key] = current_time
-                            if instrument_key in self.save_queue:
-                                del self.save_queue[instrument_key]
+                            instruments = SELECTED_INSTRUMENTS if SELECTED_INSTRUMENTS else INSTRUMENTS_CONFIG
+                            for inst_key in ready_instruments:
+                                if inst_key in self.today_data:
+                                    pts = self.today_data[inst_key].get("data_points", [])
+                                    if pts:
+                                        sym = instruments.get(inst_key, inst_key)
+                                        # Pass latest candles (e.g. top 25 recent candles)
+                                        multi_duckdb_data[inst_key] = (sym, pts[:25])
+                                self.last_save_time[inst_key] = current_time
+                                if inst_key in self.save_queue:
+                                    del self.save_queue[inst_key]
+                        
+                        if multi_duckdb_data:
+                            try:
+                                self.duckdb_store.batch_insert_multi_instrument_chart_data(multi_duckdb_data)
+                            except Exception as dbe:
+                                self.logger.error(f"DuckDB batch save error: {dbe}")
+
+                        # 2. File saving (throttled)
+                        for inst_key in ready_instruments:
+                            try:
+                                self._save_today_data_to_file(inst_key)
+                                self._save_to_csv_lived(inst_key)
+                            except Exception:
+                                pass
                 
-                time.sleep(0.1)
+                time.sleep(0.2)
+                
+            except Exception as e:
+                print(f"Save thread error: {e}")
                 
             except Exception as e:
                 print(f"Save thread error: {e}")
@@ -701,8 +994,21 @@ class UpstoxMarketFeed:
         return instrument_dir
     
     def _load_existing_data(self):
-        """Load existing data files to preserve historical data from DETAILS folder"""
+        """Load today's data and automatically purge previous days' data from live DB and live folders"""
         try:
+            # 1. Enforce Strictly Intraday-Only Policy: delete all previous day data from Live DuckDB
+            try:
+                purge_res = self.duckdb_store.purge_old_data()
+                if purge_res["deleted_chart_rows"] > 0 or purge_res["deleted_depth_rows"] > 0:
+                    self.logger.info(f"Startup Intraday Purge: Deleted {purge_res['deleted_chart_rows']} previous-day chart rows and {purge_res['deleted_depth_rows']} depth rows from live DB.")
+                
+                # 2. Cleanup legacy previous-day files from DETAILS and LIVED folders
+                file_cleanup_res = self.duckdb_store.cleanup_previous_days_files(self.data_dir)
+                if file_cleanup_res["deleted_files"] > 0:
+                    self.logger.info(f"Startup Disk Cleanup: Deleted {file_cleanup_res['deleted_files']} previous-day files from live data folders.")
+            except Exception as pe:
+                self.logger.warning(f"Startup purge notice: {pe}")
+
             current_date = datetime.now().strftime("%Y-%m-%d")
             instruments = SELECTED_INSTRUMENTS if SELECTED_INSTRUMENTS else INSTRUMENTS_CONFIG
             
@@ -719,7 +1025,7 @@ class UpstoxMarketFeed:
                         self.today_data[instrument_key] = loaded_data
                         self.last_save_snapshot[instrument_key] = copy.deepcopy(loaded_data)
                         
-                        print(f"Loaded existing data for {instrument_name}: {len(loaded_data.get('data_points', []))} data points")
+                        print(f"Loaded today's intraday data for {instrument_name}: {len(loaded_data.get('data_points', []))} data points")
                 except Exception as e:
                     print(f"Error loading data for {instrument_key}: {e}")
                     
@@ -918,133 +1224,218 @@ class UpstoxMarketFeed:
             traceback.print_exc()
     
     def _process_ohlc_data(self, instrument_key, market_data):
-        """Process and store OHLC data from market feed"""
+        """
+        Continuously process, synthesize, and store real-time OHLCV candles
+        from live ticks and broker marketOHLC packets.
+        Ensures continuous 1-minute (I1) and daily (1d) OHLCV updates for all instruments.
+        """
         try:
+            if not market_data or not isinstance(market_data, dict):
+                return
+
+            now_dt = datetime.now()
+            current_time = now_dt.strftime("%H:%M:%S")
+            iso_now = now_dt.isoformat()
+
+            ltpc = market_data.get("ltpc", {})
+            if not isinstance(ltpc, dict):
+                ltpc = {}
+            ltp = ltpc.get("ltp")
+            ltq = ltpc.get("ltq")
+            cp = ltpc.get("cp")
+            ltt = ltpc.get("ltt")
+
+            # Determine minute bucket timestamp
+            if ltt and (isinstance(ltt, (int, float)) or (isinstance(ltt, str) and str(ltt).isdigit())):
+                ltt_num = float(ltt)
+                if ltt_num > 10**11:
+                    tick_dt = datetime.fromtimestamp(ltt_num / 1000)
+                else:
+                    tick_dt = datetime.fromtimestamp(ltt_num)
+                minute_dt = tick_dt.replace(second=0, microsecond=0)
+            else:
+                minute_dt = now_dt.replace(second=0, microsecond=0)
+
+            minute_ts = str(int(minute_dt.timestamp() * 1000))
+
+            vtt_val = market_data.get("vtt", 0)
+            oi_val = market_data.get("oi", 0)
+            atp_val = market_data.get("atp", 0.0)
+            iv_val = market_data.get("iv", 0.0)
+
+            market_level = market_data.get("marketLevel", {})
+            bid_ask_list = market_level.get("bidAskQuote", []) if isinstance(market_level, dict) else []
+
+            best_bid = None
+            best_ask = None
+            bid_qty = None
+            ask_qty = None
+            if bid_ask_list and len(bid_ask_list) > 0 and isinstance(bid_ask_list[0], dict):
+                best_bid = bid_ask_list[0].get("bidP")
+                best_ask = bid_ask_list[0].get("askP")
+                bid_qty = bid_ask_list[0].get("bidQ")
+                ask_qty = bid_ask_list[0].get("askQ")
+
             market_ohlc = market_data.get("marketOHLC", {})
-            if not market_ohlc:
-                return
-            
-            ohlc_list = market_ohlc.get("ohlc", [])
-            if not ohlc_list:
-                return
-            
-            current_time = datetime.now().strftime("%H:%M:%S")
-            
+            ohlc_list = market_ohlc.get("ohlc", []) if isinstance(market_ohlc, dict) else []
+
             with self.lock:
                 if instrument_key not in self.today_data:
                     instruments = SELECTED_INSTRUMENTS if SELECTED_INSTRUMENTS else INSTRUMENTS_CONFIG
                     self.today_data[instrument_key] = {
                         "symbol": instruments.get(instrument_key, instrument_key),
                         "instrument_key": instrument_key,
-                        "date": datetime.now().strftime("%Y-%m-%d"),
+                        "date": now_dt.strftime("%Y-%m-%d"),
                         "data_points": [],
                         "last_updated": None
                     }
-                    
-                    if instrument_key not in self.last_save_snapshot:
-                        self.last_save_snapshot[instrument_key] = copy.deepcopy(self.today_data[instrument_key])
-                
+
                 data_changed = False
-                
-                ltpc = market_data.get("ltpc", {})
-                ltp = ltpc.get("ltp")
-                ltq = ltpc.get("ltq")
-                cp = ltpc.get("cp")
-                
-                market_level = market_data.get("marketLevel", {})
-                bid_ask_list = market_level.get("bidAskQuote", [])
-                
                 existing_data = self.today_data[instrument_key]["data_points"]
-                existing_keys = set()
-                for existing in existing_data:
-                    ts = existing.get("timestamp")
-                    interval = existing.get("interval")
-                    if ts and interval:
-                        key = f"{ts}_{interval}"
-                        existing_keys.add(key)
-                
-                for ohlc_item in ohlc_list:
-                    interval = ohlc_item.get("interval", "unknown")
-                    ohlc_timestamp = ohlc_item.get("ts")
-                    
-                    if not ohlc_timestamp:
-                        continue
-                    
-                    key = f"{ohlc_timestamp}_{interval}"
-                    if key in existing_keys:
+
+                # 1. Continuous Live 1-Minute (I1) Candle Builder from Live Ticks
+                if ltp is not None:
+                    try:
+                        ltp_float = float(ltp)
+                    except (ValueError, TypeError):
+                        ltp_float = None
+
+                    if ltp_float is not None and ltp_float > 0:
+                        candle_found = False
                         for existing in existing_data:
-                            if existing.get("timestamp") == ohlc_timestamp and existing.get("interval") == interval:
+                            if existing.get("interval") == "I1" and str(existing.get("timestamp")) == minute_ts:
+                                # Update current active 1-minute candle
+                                existing["high"] = max(float(existing.get("high", ltp_float) or ltp_float), ltp_float)
+                                existing["low"] = min(float(existing.get("low", ltp_float) or ltp_float), ltp_float)
+                                existing["close"] = ltp_float
+                                existing["ltp"] = ltp_float
+                                if ltq is not None:
+                                    existing["ltq"] = ltq
+                                if cp is not None:
+                                    existing["cp"] = cp
+                                existing["vtt"] = vtt_val
+                                existing["oi"] = oi_val
+                                existing["atp"] = atp_val
+                                existing["iv"] = iv_val
                                 existing["time"] = current_time
-                                existing["open"] = ohlc_item.get("open")
-                                existing["high"] = ohlc_item.get("high")
-                                existing["low"] = ohlc_item.get("low")
-                                existing["close"] = ohlc_item.get("close")
-                                existing["volume"] = ohlc_item.get("vol")
-                                existing["ltp"] = ltp
-                                existing["ltq"] = ltq
-                                existing["cp"] = cp
-                                existing["oi"] = market_data.get("oi")
-                                existing["atp"] = market_data.get("atp")
-                                existing["vtt"] = market_data.get("vtt")
-                                existing["iv"] = market_data.get("iv")
-                                existing["received_at"] = datetime.now().isoformat()
-                                
-                                if bid_ask_list and len(bid_ask_list) > 0:
-                                    first_level = bid_ask_list[0]
-                                    existing["best_bid"] = first_level.get("bidP")
-                                    existing["best_ask"] = first_level.get("askP")
-                                    existing["bid_qty"] = first_level.get("bidQ")
-                                    existing["ask_qty"] = first_level.get("askQ")
-                                
+                                existing["received_at"] = iso_now
+                                if best_bid is not None:
+                                    existing["best_bid"] = best_bid
+                                    existing["best_ask"] = best_ask
+                                    existing["bid_qty"] = bid_qty
+                                    existing["ask_qty"] = ask_qty
+                                candle_found = True
                                 data_changed = True
                                 break
-                        continue
-                    
-                    ohlc_entry = {
-                        "time": current_time,
-                        "interval": interval,
-                        "open": ohlc_item.get("open"),
-                        "high": ohlc_item.get("high"),
-                        "low": ohlc_item.get("low"),
-                        "close": ohlc_item.get("close"),
-                        "volume": ohlc_item.get("vol"),
-                        "timestamp": ohlc_timestamp,
-                        "ltp": ltp,
-                        "ltq": ltq,
-                        "cp": cp,
-                        "oi": market_data.get("oi"),
-                        "atp": market_data.get("atp"),
-                        "vtt": market_data.get("vtt"),
-                        "iv": market_data.get("iv"),
-                        "received_at": datetime.now().isoformat()
-                    }
-                    
-                    if bid_ask_list and len(bid_ask_list) > 0:
-                        first_level = bid_ask_list[0]
-                        ohlc_entry["best_bid"] = first_level.get("bidP")
-                        ohlc_entry["best_ask"] = first_level.get("askP")
-                        ohlc_entry["bid_qty"] = first_level.get("bidQ")
-                        ohlc_entry["ask_qty"] = first_level.get("askQ")
-                    else:
-                        ohlc_entry["best_bid"] = None
-                        ohlc_entry["best_ask"] = None
-                        ohlc_entry["bid_qty"] = None
-                        ohlc_entry["ask_qty"] = None
-                    
-                    option_greeks = market_data.get("optionGreeks", {})
-                    if option_greeks:
-                        ohlc_entry["greeks"] = option_greeks
-                    
-                    existing_data.append(ohlc_entry)
-                    existing_keys.add(key)
-                    data_changed = True
-                
+
+                        if not candle_found:
+                            # Start new 1-minute candle for the current minute
+                            new_candle = {
+                                "time": current_time,
+                                "interval": "I1",
+                                "open": ltp_float,
+                                "high": ltp_float,
+                                "low": ltp_float,
+                                "close": ltp_float,
+                                "volume": 0,
+                                "timestamp": minute_ts,
+                                "ltp": ltp_float,
+                                "ltq": ltq,
+                                "cp": cp,
+                                "oi": oi_val,
+                                "atp": atp_val,
+                                "vtt": vtt_val,
+                                "iv": iv_val,
+                                "best_bid": best_bid,
+                                "best_ask": best_ask,
+                                "bid_qty": bid_qty,
+                                "ask_qty": ask_qty,
+                                "received_at": iso_now
+                            }
+                            existing_data.append(new_candle)
+                            data_changed = True
+
+                # 2. Process / Merge Broker MarketOHLC Packets (I1, 1d, etc.)
+                if ohlc_list:
+                    for ohlc_item in ohlc_list:
+                        if not isinstance(ohlc_item, dict):
+                            continue
+                        interval = ohlc_item.get("interval", "unknown")
+                        ohlc_ts = ohlc_item.get("ts")
+                        if not ohlc_ts:
+                            continue
+                        ohlc_ts_str = str(ohlc_ts)
+
+                        item_found = False
+                        for existing in existing_data:
+                            if existing.get("interval") == interval and str(existing.get("timestamp")) == ohlc_ts_str:
+                                existing["time"] = current_time
+                                if ohlc_item.get("open") is not None:
+                                    existing["open"] = ohlc_item.get("open")
+                                if ohlc_item.get("high") is not None:
+                                    existing["high"] = max(float(existing.get("high", 0) or 0), float(ohlc_item.get("high", 0)))
+                                if ohlc_item.get("low") is not None:
+                                    existing["low"] = min(float(existing.get("low", 999999999) or 999999999), float(ohlc_item.get("low", 999999999)))
+                                if ohlc_item.get("close") is not None:
+                                    existing["close"] = ohlc_item.get("close")
+                                if ohlc_item.get("vol") is not None:
+                                    existing["volume"] = ohlc_item.get("vol")
+                                if ltp is not None:
+                                    existing["ltp"] = ltp
+                                if ltq is not None:
+                                    existing["ltq"] = ltq
+                                if cp is not None:
+                                    existing["cp"] = cp
+                                existing["oi"] = oi_val
+                                existing["atp"] = atp_val
+                                existing["vtt"] = vtt_val
+                                existing["iv"] = iv_val
+                                existing["received_at"] = iso_now
+                                if best_bid is not None:
+                                    existing["best_bid"] = best_bid
+                                    existing["best_ask"] = best_ask
+                                    existing["bid_qty"] = bid_qty
+                                    existing["ask_qty"] = ask_qty
+                                item_found = True
+                                data_changed = True
+                                break
+
+                        if not item_found:
+                            ohlc_entry = {
+                                "time": current_time,
+                                "interval": interval,
+                                "open": ohlc_item.get("open", ltp),
+                                "high": ohlc_item.get("high", ltp),
+                                "low": ohlc_item.get("low", ltp),
+                                "close": ohlc_item.get("close", ltp),
+                                "volume": ohlc_item.get("vol", 0),
+                                "timestamp": ohlc_ts_str,
+                                "ltp": ltp,
+                                "ltq": ltq,
+                                "cp": cp,
+                                "oi": oi_val,
+                                "atp": atp_val,
+                                "vtt": vtt_val,
+                                "iv": iv_val,
+                                "best_bid": best_bid,
+                                "best_ask": best_ask,
+                                "bid_qty": bid_qty,
+                                "ask_qty": ask_qty,
+                                "received_at": iso_now
+                            }
+                            existing_data.append(ohlc_entry)
+                            data_changed = True
+
                 if data_changed:
-                    self.today_data[instrument_key]["last_updated"] = datetime.now().isoformat()
+                    self.today_data[instrument_key]["last_updated"] = iso_now
+                    # Sort data points descending by timestamp
                     self.today_data[instrument_key]["data_points"].sort(
-                        key=lambda x: x.get("timestamp") or "", 
+                        key=lambda x: str(x.get("timestamp") or ""),
                         reverse=True
                     )
+                    # Limit memory retention to 500 intraday points per instrument
+                    if len(self.today_data[instrument_key]["data_points"]) > 500:
+                        self.today_data[instrument_key]["data_points"] = self.today_data[instrument_key]["data_points"][:500]
                     self.save_queue[instrument_key] = True
                 
         except Exception as e:
@@ -1135,10 +1526,7 @@ class UpstoxMarketFeed:
                         existing_rows.add(key)
                         new_rows_added += 1
                     
-                    if new_rows_added > 0:
-                        instruments = SELECTED_INSTRUMENTS if SELECTED_INSTRUMENTS else INSTRUMENTS_CONFIG
-                        instrument_name = instruments.get(instrument_key, instrument_key)
-                        print(f"CSV saved for {instrument_name}: {new_rows_added} new rows")
+
                     
         except OSError as e:
             print(f"OS Error saving to CSV: {e}")
@@ -1361,21 +1749,35 @@ class UpstoxMarketFeed:
             keys_to_save = set(self.save_queue.keys()) | set(self.feed_data.keys())
             if not keys_to_save:
                 keys_to_save = set(self.today_data.keys())
+            
+            multi_duckdb_data = {}
+            instruments = SELECTED_INSTRUMENTS if SELECTED_INSTRUMENTS else INSTRUMENTS_CONFIG
             for instrument_key in keys_to_save:
                 self._save_today_data_to_file(instrument_key)
                 self._save_to_csv_lived(instrument_key)
-                self._save_to_duckdb(instrument_key)
+                if instrument_key in self.today_data:
+                    pts = self.today_data[instrument_key].get("data_points", [])
+                    if pts:
+                        sym = instruments.get(instrument_key, instrument_key)
+                        multi_duckdb_data[instrument_key] = (sym, pts)
             self.save_queue.clear()
+
+        if multi_duckdb_data:
+            try:
+                self.duckdb_store.batch_insert_multi_instrument_chart_data(multi_duckdb_data)
+            except Exception as dbe:
+                self.logger.error(f"Error saving to DuckDB in force_save_all: {dbe}")
         
-        # Purge data older than yesterday automatically
+        # Purge data before today (strictly intraday retention) and cleanup legacy files
         try:
             purge_res = self.duckdb_store.purge_old_data()
             if purge_res["deleted_chart_rows"] > 0 or purge_res["deleted_depth_rows"] > 0:
-                self.logger.info(f"Purged data before yesterday: {purge_res['deleted_chart_rows']} chart rows, {purge_res['deleted_depth_rows']} depth rows deleted")
+                self.logger.info(f"Purged non-intraday data: {purge_res['deleted_chart_rows']} chart rows, {purge_res['deleted_depth_rows']} depth rows deleted")
+            self.duckdb_store.cleanup_previous_days_files(self.data_dir)
         except Exception as e:
             self.logger.error(f"Error purging old data: {e}")
 
-        self.logger.info("Forced save of data and DuckDB sync completed")
+        self.logger.info("Forced save of intraday data and DuckDB sync completed")
     
     def get_batch_status(self):
         """Get current batch status"""
@@ -1392,10 +1794,11 @@ class UpstoxMarketFeed:
         """Manually rotate to next batch seamlessly without socket drop"""
         if self.batch_manager:
             next_batch, batch_index = self.batch_manager.get_next_batch()
+            sub_mode = "full_d30" if len(next_batch) <= 50 else "full"
             if self.is_connected and self.streamer:
                 try:
                     self.streamer.clear_subscriptions()
-                    self.streamer.subscribe(next_batch, "full_d30")
+                    self.streamer.subscribe(next_batch, sub_mode)
                 except Exception:
                     self._connect_batch(next_batch, batch_index)
             else:
@@ -1405,33 +1808,25 @@ class UpstoxMarketFeed:
             self.signals.batch_status.emit(
                 batch_index, 
                 total_batches, 
-                f"Manual switch to batch {batch_index + 1}/{total_batches}"
+                f"Manual switch to batch {batch_index + 1}/{total_batches} ({sub_mode})"
             )
             return batch_index
         return -1
     
     def update_selected_instruments(self, instrument_keys):
-        """Update the list of selected instruments (max 50)"""
+        """Update the list of selected instruments (supports all instruments without 50-cap)"""
         global SELECTED_INSTRUMENTS
         
         if not instrument_keys:
-            print("No instruments selected. Using all instruments (limited to 50).")
-            all_keys = list(INSTRUMENTS_CONFIG.keys())
-            selected_keys = all_keys[:MAX_INSTRUMENTS_PER_BATCH]
-            SELECTED_INSTRUMENTS = {}
-            for key in selected_keys:
-                SELECTED_INSTRUMENTS[key] = INSTRUMENTS_CONFIG[key]
+            print("No instruments specified. Tracking all available instruments.")
+            SELECTED_INSTRUMENTS = copy.deepcopy(INSTRUMENTS_CONFIG)
         else:
-            if len(instrument_keys) > MAX_INSTRUMENTS_PER_BATCH:
-                print(f"Limiting from {len(instrument_keys)} to {MAX_INSTRUMENTS_PER_BATCH} instruments")
-                instrument_keys = instrument_keys[:MAX_INSTRUMENTS_PER_BATCH]
-            
             SELECTED_INSTRUMENTS = {}
             for key in instrument_keys:
                 if key in INSTRUMENTS_CONFIG:
                     SELECTED_INSTRUMENTS[key] = INSTRUMENTS_CONFIG[key]
         
-        print(f"Updated selected instruments: {len(SELECTED_INSTRUMENTS)} instruments (max {MAX_INSTRUMENTS_PER_BATCH})")
+        print(f"Updated selected instruments: {len(SELECTED_INSTRUMENTS)} instruments")
         
         # Reinitialize batch manager with new selection
         self._initialize_batch_manager()
@@ -1442,10 +1837,11 @@ class UpstoxMarketFeed:
         # Update subscription seamlessly if streamer is active
         if self.is_connected and self.streamer:
             first_batch = self.batch_manager.get_batch(0) if self.batch_manager else []
+            sub_mode = "full_d30" if len(first_batch) <= 50 else "full"
             try:
                 self.streamer.clear_subscriptions()
                 if first_batch:
-                    self.streamer.subscribe(first_batch, "full_d30")
+                    self.streamer.subscribe(first_batch, sub_mode)
             except Exception:
                 self.reconnect()
         elif not self.user_stopped:

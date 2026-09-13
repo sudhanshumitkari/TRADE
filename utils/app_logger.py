@@ -259,6 +259,7 @@ def setup_logging(app_name="TRADE", level=logging.INFO, redirect_stdout_stderr=T
     # Suppress verbose third-party loggers if desired
     logging.getLogger("urllib3").setLevel(logging.WARNING)
     logging.getLogger("requests").setLevel(logging.WARNING)
+    logging.getLogger("websocket").setLevel(logging.INFO)
 
     # Hook uncaught exceptions to log them with full traceback
     def global_excepthook(exc_type, exc_value, exc_traceback):

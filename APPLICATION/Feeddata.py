@@ -1101,9 +1101,7 @@ class InstrumentSelectionTab(QWidget):
         self.all_instruments = get_instruments_config()
         selected = list(get_selected_instruments().keys())
         if not selected:
-            selected = list(self.all_instruments.keys())[:50]
-        else:
-            selected = selected[:50]
+            selected = list(self.all_instruments.keys())
         self.selected_instruments = set(selected)
         
         # Debounce timer for smooth typing without UI freeze
@@ -1119,19 +1117,19 @@ class InstrumentSelectionTab(QWidget):
         
         # Header
         header_layout = QHBoxLayout()
-        info_label = QLabel("Instrument Selection (Max 50)")
+        info_label = QLabel("Instrument Selection & Feed Streaming")
         info_label.setFont(QFont("Arial", 14, QFont.Bold))
         header_layout.addWidget(info_label)
         
-        self.selection_count_label = QLabel(f"Selected: {len(self.selected_instruments)}/50")
-        self.selection_count_label.setFont(QFont("Arial", 12))
+        self.selection_count_label = QLabel("")
+        self.selection_count_label.setFont(QFont("Arial", 11, QFont.Bold))
         header_layout.addWidget(self.selection_count_label)
         header_layout.addStretch()
         layout.addLayout(header_layout)
         
-        # Limitation note
-        note_label = QLabel("⚠️ Note: Only first 50 instruments can be selected (Maximum 50 selection limit).")
-        note_label.setStyleSheet("color: #f39c12; font-size: 11px; font-weight: bold; margin-bottom: 2px;")
+        # Streaming Mode Note
+        note_label = QLabel("💡 Upstox Live Feed: Select all instruments (up to 1,500) for full real-time OHLCV updates; select <= 50 instruments for 30-level depth.")
+        note_label.setStyleSheet("color: #3498db; font-size: 11px; margin-bottom: 2px;")
         layout.addWidget(note_label)
         
         # Search
@@ -1146,9 +1144,13 @@ class InstrumentSelectionTab(QWidget):
         
         # Buttons
         btn_layout = QHBoxLayout()
-        select_all_btn = QPushButton("Select Up to 50")
-        select_all_btn.clicked.connect(self.select_up_to_50)
+        select_all_btn = QPushButton("Select All")
+        select_all_btn.clicked.connect(self.select_all_instruments)
         btn_layout.addWidget(select_all_btn)
+
+        top_50_btn = QPushButton("Top 50 (30-Depth)")
+        top_50_btn.clicked.connect(self.select_up_to_50)
+        btn_layout.addWidget(top_50_btn)
         
         clear_all_btn = QPushButton("Clear All")
         clear_all_btn.clicked.connect(self.clear_all_selected)
@@ -1229,7 +1231,6 @@ class InstrumentSelectionTab(QWidget):
         self.instrument_table.setRowCount(len(matched_items))
         
         for row, (key, name) in enumerate(matched_items):
-            # Native checkable item (100x faster than setCellWidget)
             check_item = QTableWidgetItem()
             check_item.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
             check_item.setCheckState(Qt.Checked if key in self.selected_instruments else Qt.Unchecked)
@@ -1237,12 +1238,10 @@ class InstrumentSelectionTab(QWidget):
             check_item.setTextAlignment(Qt.AlignCenter)
             self.instrument_table.setItem(row, 0, check_item)
             
-            # Key item
             key_item = QTableWidgetItem(key)
             key_item.setToolTip(key)
             self.instrument_table.setItem(row, 1, key_item)
             
-            # Name item
             name_item = QTableWidgetItem(name)
             name_item.setToolTip(name)
             self.instrument_table.setItem(row, 2, name_item)
@@ -1256,7 +1255,7 @@ class InstrumentSelectionTab(QWidget):
         self.status_label.setText(f"Showing {len(matched_items)} instruments (Total: {len(self.all_instruments)})")
     
     def on_table_item_changed(self, item):
-        """Handle native checkbox state changes efficiently"""
+        """Handle native checkbox state changes efficiently without artificial 50 cap"""
         if self._is_populating or item.column() != 0:
             return
         
@@ -1265,41 +1264,35 @@ class InstrumentSelectionTab(QWidget):
             return
         
         if item.checkState() == Qt.Checked:
-            if len(self.selected_instruments) >= 50 and key not in self.selected_instruments:
-                self.instrument_table.blockSignals(True)
-                item.setCheckState(Qt.Unchecked)
-                self.instrument_table.blockSignals(False)
-                QMessageBox.warning(self, "Limit Reached", 
-                                   f"Cannot select more than 50 instruments (Maximum 50 selection limit).\n"
-                                   f"Currently selected: {len(self.selected_instruments)}")
-                return
             self.selected_instruments.add(key)
         else:
             self.selected_instruments.discard(key)
         
         self.update_count_label()
     
+    def select_all_instruments(self):
+        """Select all instruments for live OHLCV feed"""
+        self.selected_instruments = set(self.all_instruments.keys())
+        self.instrument_table.blockSignals(True)
+        for row in range(self.instrument_table.rowCount()):
+            item = self.instrument_table.item(row, 0)
+            if item:
+                item.setCheckState(Qt.Checked)
+        self.instrument_table.blockSignals(False)
+        self.update_count_label()
+
     def select_up_to_50(self):
-        """Select up to 50 instruments from the filtered list"""
-        remaining = 50 - len(self.selected_instruments)
-        if remaining <= 0:
-            QMessageBox.information(self, "Limit Reached", "Already selected 50 instruments (Maximum 50 limit).")
-            return
+        """Select first 50 instruments (optimized for 30-level market depth)"""
+        self.selected_instruments.clear()
+        all_keys = list(self.all_instruments.keys())[:50]
+        self.selected_instruments = set(all_keys)
         
         self.instrument_table.blockSignals(True)
-        count = 0
         for row in range(self.instrument_table.rowCount()):
-            if count >= remaining:
-                break
-            
             item = self.instrument_table.item(row, 0)
             if item:
                 key = item.data(Qt.UserRole)
-                if key and key not in self.selected_instruments:
-                    item.setCheckState(Qt.Checked)
-                    self.selected_instruments.add(key)
-                    count += 1
-        
+                item.setCheckState(Qt.Checked if key in self.selected_instruments else Qt.Unchecked)
         self.instrument_table.blockSignals(False)
         self.update_count_label()
     
@@ -1337,14 +1330,15 @@ class InstrumentSelectionTab(QWidget):
         self.update_count_label()
     
     def update_count_label(self):
-        """Update the selection count label"""
+        """Update the selection count and live streaming mode badge"""
         count = len(self.selected_instruments)
-        self.selection_count_label.setText(f"Selected: {count}/50")
-        
-        if count >= 50:
-            self.selection_count_label.setStyleSheet("color: #e74c3c; font-weight: bold;")
+        total = len(self.all_instruments)
+        if count <= 50:
+            self.selection_count_label.setText(f"Selected: {count}/{total}  [Mode: 30-Level Depth]")
+            self.selection_count_label.setStyleSheet("color: #2ecc71; font-weight: bold;")
         else:
-            self.selection_count_label.setStyleSheet("color: #e8e8e8;")
+            self.selection_count_label.setText(f"Selected: {count}/{total}  [Mode: Full OHLCV Live]")
+            self.selection_count_label.setStyleSheet("color: #3498db; font-weight: bold;")
     
     def apply_selection(self):
         """Apply the selected instruments to the feed"""
@@ -1362,8 +1356,10 @@ class InstrumentSelectionTab(QWidget):
         if self.parent_window and hasattr(self.parent_window, 'api_feed'):
             try:
                 self.parent_window.api_feed.update_selected_instruments(selected_keys)
+                sub_mode = "30-Level Depth" if len(selected_keys) <= 50 else "Full OHLCV Stream"
                 QMessageBox.information(self, "Success", 
                                        f"Successfully updated to {len(selected_keys)} instruments.\n"
+                                       f"Mode: {sub_mode}\n"
                                        f"Data feed will now track these instruments.")
                 self.instrument_selected.emit()
             except Exception as e:
@@ -1380,11 +1376,11 @@ class InstrumentSelectionTab(QWidget):
     def reload_instruments(self):
         """Reload all instruments from updated configuration and refresh UI"""
         self.all_instruments = get_instruments_config()
-        # Keep any existing selections that are still in all_instruments, or default to top 50
+        # Keep any existing selections that are still in all_instruments, or default to all
         current_selected = [k for k in self.selected_instruments if k in self.all_instruments]
         if not current_selected:
-            current_selected = list(self.all_instruments.keys())[:50]
-        self.selected_instruments = set(current_selected[:50])
+            current_selected = list(self.all_instruments.keys())
+        self.selected_instruments = set(current_selected)
         self.search_input.blockSignals(True)
         self.search_input.clear()
         self.search_input.blockSignals(False)
@@ -1654,10 +1650,10 @@ class MarketFeedUI(QMainWindow):
         completer.activated.connect(self.on_completer_activated)
         self.instrument_combo.setCompleter(completer)
         
-        # Populate initially with present stocks only (up to 50)
+        # Populate initially with present stocks
         present = get_selected_instruments()
         if not present:
-            present = {k: INSTRUMENTS_CONFIG[k] for k in list(INSTRUMENTS_CONFIG.keys())[:50] if k in INSTRUMENTS_CONFIG}
+            present = INSTRUMENTS_CONFIG
         for key, name in present.items():
             self.instrument_combo.addItem(name, key)
             
@@ -1787,8 +1783,8 @@ class MarketFeedUI(QMainWindow):
         return self.log_viewer
     
     def on_instruments_selected(self):
-        """Handle instrument selection update - update search bar with present stocks only"""
-        selected_keys = self.selection_tab.get_selected_keys()[:50]
+        """Handle instrument selection update - update search bar with present stocks"""
+        selected_keys = self.selection_tab.get_selected_keys()
         count = len(selected_keys)
         self.statusBar().showMessage(f"Updated to {count} instruments. Reconnecting feed...", 5000)
         
@@ -1983,7 +1979,7 @@ class MarketFeedUI(QMainWindow):
             self.market_depth_widget.clear_depth()
     
     def update_overview_table(self, feed_data):
-        """Update the overview table with latest data"""
+        """Update the overview table with latest data efficiently"""
         try:
             if not feed_data:
                 self.overview_table.setRowCount(0)
@@ -1994,6 +1990,7 @@ class MarketFeedUI(QMainWindow):
                     self.overview_table.setItem(0, col, no_data_item)
                 return
                 
+            self.overview_table.setUpdatesEnabled(False)
             self.overview_table.setRowCount(len(feed_data))
             
             for row, (instrument, data) in enumerate(feed_data.items()):
@@ -2044,7 +2041,9 @@ class MarketFeedUI(QMainWindow):
                 atp = market_data.get("atp", 0)
                 iv = market_data.get("iv", 0)
                 
-                self.overview_table.setItem(row, 0, QTableWidgetItem(friendly_name))
+                inst_item = QTableWidgetItem(friendly_name)
+                inst_item.setData(Qt.UserRole, instrument)
+                self.overview_table.setItem(row, 0, inst_item)
                 
                 ltp_text = f"₹{ltp:.2f}" if ltp > 0 else "--"
                 ltp_item = QTableWidgetItem(ltp_text)
@@ -2084,6 +2083,8 @@ class MarketFeedUI(QMainWindow):
                 self.overview_table.setItem(row, 9, QTableWidgetItem(iv_text))
         except Exception as e:
             print(f"Error updating overview table: {e}")
+        finally:
+            self.overview_table.setUpdatesEnabled(True)
     
     def update_detail_view(self, instrument, data):
         """Update detailed view for selected instrument"""

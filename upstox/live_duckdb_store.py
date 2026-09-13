@@ -9,6 +9,7 @@ import os
 import json
 import threading
 import time
+import re
 from datetime import datetime, timezone, timedelta, date
 from typing import List, Dict, Optional, Tuple, Any, Union
 import duckdb
@@ -150,8 +151,10 @@ class LiveDuckDBStore:
 
     def purge_old_data(self, reference_date: Optional[Union[date, datetime]] = None) -> Dict[str, int]:
         """
-        Automatic Retention Engine:
-        Deletes all data before yesterday, retaining only Today (T) and Yesterday (T-1) in IST.
+        Automatic Retention Engine (Strictly Intraday Only):
+        Deletes all data before today, retaining ONLY Today (T) in IST.
+        When next day arrives (date rollover or next-day startup), previous day's data
+        is automatically deleted because historical data will be fetched and stored in historicaldb.
         Returns the count of deleted rows from each table.
         """
         if self.read_only:
@@ -165,9 +168,8 @@ class LiveDuckDBStore:
         else:
             today_date = reference_date
 
-        yesterday_date = today_date - timedelta(days=1)
-        # Cutoff: strictly less than yesterday
-        cutoff_date = yesterday_date
+        # Cutoff: strictly less than today (intraday only retention)
+        cutoff_date = today_date
 
         deleted_chart = 0
         deleted_depth = 0
@@ -203,8 +205,47 @@ class LiveDuckDBStore:
             "deleted_chart_rows": deleted_chart,
             "deleted_depth_rows": deleted_depth,
             "cutoff_date": cutoff_date.isoformat(),
-            "retained_dates": [yesterday_date.isoformat(), today_date.isoformat()]
+            "retained_dates": [today_date.isoformat()]
         }
+
+    def cleanup_previous_days_files(self, data_dir: Optional[str] = None, reference_date: Optional[Union[date, datetime]] = None) -> Dict[str, int]:
+        """
+        Delete legacy daily JSON and CSV files from DETAILS and LIVED folders
+        that are strictly older than today (or reference_date).
+        Ensures disk space is preserved and only today's intraday files remain.
+        """
+        if data_dir is None:
+            data_dir = os.getenv("DATA_DIR", r"D:\DATA")
+        
+        now_ist = datetime.now(IST)
+        if reference_date is None:
+            today_date = now_ist.date()
+        elif isinstance(reference_date, datetime):
+            today_date = reference_date.astimezone(IST).date() if reference_date.tzinfo else reference_date.date()
+        else:
+            today_date = reference_date
+
+        today_str = today_date.strftime("%Y-%m-%d")
+        deleted_files = 0
+
+        for folder_name in ["DETAILS", "LIVED"]:
+            folder_path = os.path.join(data_dir, folder_name)
+            if not os.path.exists(folder_path):
+                continue
+            for root, dirs, files in os.walk(folder_path):
+                for f in files:
+                    match = re.match(r"^(\d{4}-\d{2}-\d{2})", f)
+                    if match:
+                        file_date_str = match.group(1)
+                        if file_date_str < today_str:
+                            try:
+                                full_p = os.path.join(root, f)
+                                os.remove(full_p)
+                                deleted_files += 1
+                            except Exception:
+                                pass
+
+        return {"deleted_files": deleted_files, "cutoff_date": today_str}
 
     def maybe_purge_periodic(self):
         """Helper to run purge periodically (e.g. hourly or upon date rollover) without blocking"""
@@ -366,6 +407,163 @@ class LiveDuckDBStore:
             except Exception as e:
                 import logging
                 logging.error(f"Error inserting live chart data into DuckDB: {e}")
+                return 0
+
+        self.maybe_purge_periodic()
+        return len(records)
+
+    def batch_insert_multi_instrument_chart_data(self, multi_instrument_points: Dict[str, Tuple[str, List[Dict[str, Any]]]]) -> int:
+        """
+        High-Performance Multi-Instrument Batch Upsert.
+        Persists live OHLCV data for all instruments in a single DuckDB transaction.
+        Args:
+            multi_instrument_points: Dict[instrument_key -> (symbol, data_points_list)]
+        """
+        if not multi_instrument_points or self.read_only:
+            return 0
+
+        records = []
+        now_ist = datetime.now(IST)
+
+        def _to_float(v, default=0.0):
+            if v is None:
+                return default
+            try:
+                return float(v)
+            except (ValueError, TypeError):
+                return default
+
+        def _to_int(v, default=0):
+            if v is None:
+                return default
+            try:
+                return int(float(v))
+            except (ValueError, TypeError):
+                return default
+
+        for inst_key, (symbol, pts) in multi_instrument_points.items():
+            if not pts:
+                continue
+            for pt in pts:
+                ts_raw = pt.get("timestamp") or pt.get("received_at") or now_ist
+                if isinstance(ts_raw, (int, float)) or (isinstance(ts_raw, str) and str(ts_raw).isdigit()):
+                    num_ts = float(ts_raw)
+                    if num_ts > 10**11:
+                        dt = datetime.fromtimestamp(num_ts / 1000, tz=timezone.utc).astimezone(IST)
+                    elif num_ts > 10**8:
+                        dt = datetime.fromtimestamp(num_ts, tz=timezone.utc).astimezone(IST)
+                    else:
+                        dt = now_ist
+                elif isinstance(ts_raw, datetime):
+                    dt = ts_raw.astimezone(IST) if ts_raw.tzinfo else ts_raw.replace(tzinfo=IST)
+                elif isinstance(ts_raw, str):
+                    try:
+                        dt = pd.to_datetime(ts_raw).to_pydatetime()
+                        dt = dt.astimezone(IST) if dt.tzinfo else dt.replace(tzinfo=IST)
+                    except Exception:
+                        dt = now_ist
+                else:
+                    dt = now_ist
+
+                trade_date = dt.date()
+                interval = str(pt.get("interval", "I1"))
+
+                open_val = _to_float(pt.get("open"), 0.0)
+                high_val = _to_float(pt.get("high"), open_val)
+                low_val = _to_float(pt.get("low"), open_val)
+                close_val = _to_float(pt.get("close"), open_val)
+                volume_val = _to_float(pt.get("volume"), 0.0)
+                ltp_val = _to_float(pt.get("ltp"), close_val)
+                ltq_val = _to_int(pt.get("ltq"), 0)
+                cp_val = _to_float(pt.get("cp"), 0.0)
+                oi_val = _to_int(pt.get("oi"), 0)
+                atp_val = _to_float(pt.get("atp"), 0.0)
+                vtt_val = _to_int(pt.get("vtt"), 0)
+                iv_val = _to_float(pt.get("iv"), 0.0)
+                best_bid_val = _to_float(pt.get("best_bid"), 0.0) if pt.get("best_bid") is not None else None
+                best_ask_val = _to_float(pt.get("best_ask"), 0.0) if pt.get("best_ask") is not None else None
+                bid_qty_val = _to_int(pt.get("bid_qty"), 0) if pt.get("bid_qty") is not None else None
+                ask_qty_val = _to_int(pt.get("ask_qty"), 0) if pt.get("ask_qty") is not None else None
+
+                recv_raw = pt.get("received_at")
+                if recv_raw and isinstance(recv_raw, str):
+                    try:
+                        recv_dt = pd.to_datetime(recv_raw).to_pydatetime()
+                        recv_dt = recv_dt.astimezone(IST) if recv_dt.tzinfo else recv_dt.replace(tzinfo=IST)
+                    except Exception:
+                        recv_dt = now_ist
+                elif isinstance(recv_raw, datetime):
+                    recv_dt = recv_raw.astimezone(IST) if recv_raw.tzinfo else recv_raw.replace(tzinfo=IST)
+                else:
+                    recv_dt = now_ist
+
+                records.append({
+                    "instrument_key": str(inst_key),
+                    "symbol": str(symbol),
+                    "timestamp": dt,
+                    "trade_date": trade_date,
+                    "interval": interval,
+                    "open": open_val,
+                    "high": high_val,
+                    "low": low_val,
+                    "close": close_val,
+                    "volume": volume_val,
+                    "ltp": ltp_val,
+                    "ltq": ltq_val,
+                    "cp": cp_val,
+                    "oi": oi_val,
+                    "atp": atp_val,
+                    "vtt": vtt_val,
+                    "iv": iv_val,
+                    "best_bid": best_bid_val,
+                    "best_ask": best_ask_val,
+                    "bid_qty": bid_qty_val,
+                    "ask_qty": ask_qty_val,
+                    "received_at": recv_dt
+                })
+
+        if not records:
+            return 0
+
+        df = pd.DataFrame(records)
+
+        with self._lock:
+            try:
+                self.conn.register("tmp_batch_chart_insert", df)
+                self.conn.execute("""
+                    INSERT INTO live_chart_data (
+                        instrument_key, symbol, timestamp, trade_date, interval,
+                        open, high, low, close, volume, ltp, ltq, cp, oi, atp,
+                        vtt, iv, best_bid, best_ask, bid_qty, ask_qty, received_at
+                    )
+                    SELECT 
+                        instrument_key, symbol, timestamp, trade_date, interval,
+                        open, high, low, close, volume, ltp, ltq, cp, oi, atp,
+                        vtt, iv, best_bid, best_ask, bid_qty, ask_qty, received_at
+                    FROM tmp_batch_chart_insert
+                    ON CONFLICT (instrument_key, timestamp, interval) DO UPDATE SET
+                        open = EXCLUDED.open,
+                        high = EXCLUDED.high,
+                        low = EXCLUDED.low,
+                        close = EXCLUDED.close,
+                        volume = EXCLUDED.volume,
+                        ltp = EXCLUDED.ltp,
+                        ltq = EXCLUDED.ltq,
+                        cp = EXCLUDED.cp,
+                        oi = EXCLUDED.oi,
+                        atp = EXCLUDED.atp,
+                        vtt = EXCLUDED.vtt,
+                        iv = EXCLUDED.iv,
+                        best_bid = EXCLUDED.best_bid,
+                        best_ask = EXCLUDED.best_ask,
+                        bid_qty = EXCLUDED.bid_qty,
+                        ask_qty = EXCLUDED.ask_qty,
+                        received_at = EXCLUDED.received_at;
+                """)
+                self.conn.unregister("tmp_batch_chart_insert")
+            except Exception as e:
+                import logging
+                logging.error(f"Error in batch_insert_multi_instrument_chart_data: {e}")
                 return 0
 
         self.maybe_purge_periodic()
@@ -733,6 +931,25 @@ class LiveDuckDBStore:
                 "depth_dates_present": depth_dates,
                 "db_path": self.db_path
             }
+
+    @property
+    def lock(self):
+        """Thread safety lock accessor"""
+        return self._lock
+
+    def get_record_count(self, table_name: str = "live_chart_data") -> int:
+        """Return the current total row count in the specified table"""
+        safe_tables = {"live_chart_data", "live_market_depth"}
+        target_table = table_name.strip().lower()
+        if target_table not in safe_tables:
+            target_table = "live_chart_data"
+            
+        with self._lock:
+            try:
+                count = self.conn.execute(f"SELECT COUNT(*) FROM {target_table}").fetchone()[0]
+                return int(count)
+            except Exception:
+                return 0
 
     def close(self):
         """Close database connection cleanly"""
