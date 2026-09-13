@@ -5,6 +5,7 @@ import os
 import re
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
+from typing import List, Dict, Optional, Tuple, Any, Union
 
 # Prevent QtWebEngine GPU disk cache access denied error on Windows
 os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-gpu-shader-disk-cache --disable-gpu-program-cache")
@@ -20,6 +21,10 @@ from PyQt5.QtWebEngineWidgets import QWebEngineView
 
 # Add parent directory to path to import upstox modules
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
+import numpy as np
+import urllib.parse
+import urllib.request
+from HistoricalD.aggregator import TimeframeAggregator, IST
 from upstox.fetch import UpstoxMarketFeed, get_instruments_config, reload_instruments_config
 from upstox.live_duckdb_store import LiveDuckDBStore
 from chart.chart_data_service import ChartDataService
@@ -72,6 +77,259 @@ class LiveDataThread(QThread):
         self.is_running = False
 
 
+class LiveChartDataLoaderThread(QThread):
+    """
+    Asynchronous Worker Thread for Live Chart Data:
+    1. Loads ALL historical candles for the instrument for the requested timeframe up to yesterday.
+    2. Fetches today's intraday candles (via Upstox public intraday API when software is started at any time,
+       and queries DuckDB live_chart_data).
+    3. Ensures ONLY current day live data is shown (no stale previous-day live CSV files).
+    4. Merges historical + today's live candles chronologically without previous-day contamination.
+    5. Emits data_ready(chart_points, latest_candle, symbol, tf, diagnostics).
+    """
+    data_ready = pyqtSignal(list, dict, str, str, dict)
+    error_occurred = pyqtSignal(str, str, str)
+
+    def __init__(
+        self,
+        service: ChartDataService,
+        duckdb_store: LiveDuckDBStore,
+        instrument: str,
+        instrument_key: Optional[str],
+        timeframe: str,
+        limit: Optional[int] = None,
+        data_directory: str = "",
+        parent=None
+    ):
+        super().__init__(parent)
+        self.service = service
+        self.duckdb_store = duckdb_store
+        self.instrument = instrument
+        self.instrument_key = instrument_key
+        self.timeframe = timeframe
+        self.limit = limit
+        self.data_directory = data_directory
+        self.is_aborted = False
+
+    def abort(self):
+        self.is_aborted = True
+
+    def fetch_today_intraday_candles(self, inst_key: str) -> List[Dict[str, Any]]:
+        """Fetch today's 1-minute intraday candles from Upstox API"""
+        try:
+            encoded_key = urllib.parse.quote(inst_key, safe='')
+            url = f"https://api.upstox.com/v2/historical-candle/intraday/{encoded_key}/1minute"
+            req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "TradeApp/1.0"})
+            with urllib.request.urlopen(req, timeout=5) as response:
+                if response.status == 200:
+                    payload = json.loads(response.read().decode('utf-8'))
+                    candles = payload.get("data", {}).get("candles", [])
+                    points = []
+                    for c in candles:
+                        if len(c) >= 6:
+                            points.append({
+                                'timestamp': c[0],
+                                'open': float(c[1]),
+                                'high': float(c[2]),
+                                'low': float(c[3]),
+                                'close': float(c[4]),
+                                'volume': float(c[5]),
+                                'interval': '1m'
+                            })
+                    return points
+        except Exception:
+            pass
+        return []
+
+    def _load_today_csv_data(self, inst_key: str, today_start_ist: datetime) -> Optional[pd.DataFrame]:
+        """Loads CSV files strictly matching today's date"""
+        if not self.data_directory or not os.path.exists(self.data_directory):
+            return None
+
+        today_str = today_start_ist.strftime("%Y-%m-%d")
+        target_norms = set()
+        if self.instrument:
+            target_norms.add(re.sub(r'[^a-zA-Z0-9]', '', self.instrument).lower())
+        if inst_key:
+            target_norms.add(re.sub(r'[^a-zA-Z0-9]', '', inst_key).lower())
+
+        target_norms.discard("")
+        if not target_norms:
+            return None
+
+        matched_dirs = []
+        try:
+            for item in os.listdir(self.data_directory):
+                item_path = os.path.join(self.data_directory, item)
+                if os.path.isdir(item_path):
+                    norm = re.sub(r'[^a-zA-Z0-9]', '', item).lower()
+                    if norm in target_norms or any(t in norm or norm in t for t in target_norms):
+                        matched_dirs.append(item_path)
+        except Exception:
+            return None
+
+        today_files = []
+        for d in matched_dirs:
+            for f in os.listdir(d):
+                if f.startswith(today_str) and f.endswith('.csv'):
+                    today_files.append(os.path.join(d, f))
+
+        if not today_files:
+            return None
+
+        dfs = []
+        for fp in sorted(today_files):
+            try:
+                df = pd.read_csv(fp)
+                if not df.empty:
+                    dfs.append(df)
+            except Exception:
+                pass
+
+        if not dfs:
+            return None
+
+        return pd.concat(dfs, ignore_index=True)
+
+    def _format_live_df_for_chart(self, df: pd.DataFrame) -> List[Dict[str, Any]]:
+        """Vectorized conversion of live dataframe to Lightweight Chart points"""
+        if df is None or df.empty:
+            return []
+        try:
+            df_work = df.copy()
+            col_map = {
+                'Date': 'timestamp', 'date': 'timestamp', 'datetime': 'timestamp',
+                'Open': 'open', 'High': 'high', 'Low': 'low', 'Close': 'close',
+                'Volume': 'volume', 'Vol': 'volume'
+            }
+            df_work = df_work.rename(columns={k: v for k, v in col_map.items() if k in df_work.columns})
+
+            ts = pd.to_datetime(df_work['timestamp'])
+            if hasattr(ts.dt, 'tz') and ts.dt.tz is not None:
+                utc_ts = ts.dt.tz_convert('UTC')
+            else:
+                utc_ts = ts.dt.tz_localize('Asia/Kolkata').dt.tz_convert('UTC')
+
+            epoch = pd.Timestamp('1970-01-01', tz='UTC')
+            df_work['time'] = (utc_ts - epoch).dt.total_seconds().astype('int64')
+
+            for col in ['open', 'high', 'low', 'close']:
+                df_work[col] = pd.to_numeric(df_work[col], errors='coerce')
+
+            if 'volume' in df_work.columns:
+                df_work['volume'] = pd.to_numeric(df_work['volume'], errors='coerce').fillna(0)
+            else:
+                df_work['volume'] = 0
+
+            df_work = df_work.dropna(subset=['time', 'open', 'high', 'low', 'close'])
+            df_work = df_work.drop_duplicates(subset=['time']).sort_values('time')
+
+            times = df_work['time'].to_numpy(dtype='int64')
+            opens = np.round(df_work['open'].to_numpy(dtype='float64'), 2)
+            highs = np.round(df_work['high'].to_numpy(dtype='float64'), 2)
+            lows = np.round(df_work['low'].to_numpy(dtype='float64'), 2)
+            closes = np.round(df_work['close'].to_numpy(dtype='float64'), 2)
+            vols = df_work['volume'].to_numpy(dtype='float64')
+
+            return [
+                {
+                    'time': int(t),
+                    'open': float(o),
+                    'high': float(h),
+                    'low': float(l),
+                    'close': float(c),
+                    'volume': float(v)
+                }
+                for t, o, h, l, c, v in zip(times, opens, highs, lows, closes, vols)
+            ]
+        except Exception as e:
+            print(f"[LiveChart] Error formatting live df: {e}")
+            return []
+
+    def run(self):
+        try:
+            inst_key = self.instrument_key or self.service.resolve_instrument_key(self.instrument)
+            now_ist = datetime.now(IST)
+            today_start_ist = now_ist.replace(hour=0, minute=0, second=0, microsecond=0)
+
+            # 1. Fetch ALL historical candles up to yesterday
+            historical_points = []
+            diag = {}
+            try:
+                pts, diag = self.service.get_candles(
+                    instrument=inst_key,
+                    timeframe=self.timeframe,
+                    end_time=today_start_ist,
+                    limit=self.limit
+                )
+                if pts:
+                    historical_points = pts
+            except Exception as hist_err:
+                print(f"[LiveChart] Historical query notice: {hist_err}")
+
+            if self.is_aborted:
+                return
+
+            # 2. Fetch/Query today's intraday live candles
+            live_df = None
+            if self.duckdb_store and not getattr(self.duckdb_store, 'read_only', False):
+                try:
+                    live_df = self.duckdb_store.query_live_candles(
+                        instrument_key=inst_key,
+                        timeframe=self.timeframe,
+                        only_today=True,
+                        limit=None
+                    )
+                except Exception:
+                    live_df = None
+
+            # If software started at any time and live_df is empty or missing, fetch from Upstox intraday API!
+            if live_df is None or live_df.empty:
+                intraday_points = self.fetch_today_intraday_candles(inst_key)
+                if intraday_points and self.duckdb_store and not getattr(self.duckdb_store, 'read_only', False):
+                    try:
+                        self.duckdb_store.insert_live_chart_data(inst_key, self.instrument, intraday_points)
+                        live_df = self.duckdb_store.query_live_candles(
+                            instrument_key=inst_key,
+                            timeframe=self.timeframe,
+                            only_today=True,
+                            limit=None
+                        )
+                    except Exception as ins_err:
+                        print(f"[LiveChart] Error saving intraday candles to DuckDB: {ins_err}")
+
+            # Fallback to today's LIVED CSV if DuckDB still empty (strictly for today)
+            if (live_df is None or live_df.empty) and self.data_directory and os.path.exists(self.data_directory):
+                live_df = self._load_today_csv_data(inst_key, today_start_ist)
+
+            live_points = self._format_live_df_for_chart(live_df) if (live_df is not None and not live_df.empty) else []
+
+            if self.is_aborted:
+                return
+
+            # 3. Merge Historical (up to yesterday) + Live (today only)
+            merged_map = {}
+            for pt in historical_points:
+                merged_map[int(pt['time'])] = pt
+
+            for pt in live_points:
+                # Live points for today take precedence
+                merged_map[int(pt['time'])] = pt
+
+            chart_data = sorted(merged_map.values(), key=lambda x: x['time'])
+            if self.limit and len(chart_data) > self.limit:
+                chart_data = chart_data[-self.limit:]
+
+            latest_candle = chart_data[-1] if chart_data else None
+
+            if not self.is_aborted:
+                self.data_ready.emit(chart_data, latest_candle or {}, self.instrument, self.timeframe, diag)
+
+        except Exception as e:
+            if not self.is_aborted:
+                self.error_occurred.emit(str(e), self.instrument, self.timeframe)
+
+
 class ChartWidget(QWidget):
     """Enhanced Chart widget for displaying financial data with instrument selection and live updates"""
     
@@ -80,7 +338,7 @@ class ChartWidget(QWidget):
     def __init__(self, parent=None, market_feed=None):
         super().__init__(parent)
         self.chart_data = {}
-        self.current_timeframe = "1m"  # Default timeframe
+        self.current_timeframe = "5m"  # Default timeframe
         self.current_instrument = None
         self.current_instrument_key = None
         self.web = None
@@ -93,7 +351,9 @@ class ChartWidget(QWidget):
         self.market_feed = market_feed
         self.live_data_thread = None  # Thread for live data
         self.feed_data_cache = {}
-        self.candle_limit = 5000
+        self.candle_limit = None  # Default to None ("All" historical data)
+        self.loader_thread: Optional[LiveChartDataLoaderThread] = None
+        self.last_candle_db_save = 0.0
         
         # Path to LIVED data directory
         data_dir = os.getenv("DATA_DIR", r"D:\DATA")
@@ -116,7 +376,9 @@ class ChartWidget(QWidget):
             "15m": 900,
             "30m": 1800,
             "1h": 3600,
-            "1d": 86400
+            "1d": 86400,
+            "1w": 604800,
+            "1mo": 2592000
         }
         
         self.timeframe_rules = {
@@ -127,19 +389,12 @@ class ChartWidget(QWidget):
             "15m": "15min",
             "30m": "30min",
             "1h": "1h",
-            "1d": "1D"
+            "1d": "1D",
+            "1w": "1W",
+            "1mo": "MS"
         }
         
-        self.timeframes = {
-            "1m": "1m",
-            "3m": "3m",
-            "5m": "5m", 
-            "10m": "10m",
-            "15m": "15m",
-            "30m": "30m",
-            "1h": "1h",
-            "1d": "1d"
-        }
+        self.supported_timeframes = ["1m", "3m", "5m", "10m", "15m", "30m", "1h", "1d", "1w", "1mo"]
         
         self.init_ui()
         self.init_live_data()
@@ -235,19 +490,87 @@ class ChartWidget(QWidget):
                 font-size: 13px;
             }
         """)
-        self.timeframe_combo.addItems(["1m", "5m", "10m", "15m", "1h", "1d"])
-        self.timeframe_combo.setCurrentText("1m")  # Set default to 1 minute
+        self.timeframe_combo.addItems(self.supported_timeframes)
+        self.timeframe_combo.setCurrentText(self.current_timeframe)
         self.timeframe_combo.currentTextChanged.connect(self.on_timeframe_changed)
         
         timeframe_layout.addWidget(self.timeframe_label)
         timeframe_layout.addWidget(self.timeframe_combo)
         
-        # Separator
+        # Separator 2
         separator2 = QFrame()
         separator2.setFrameShape(QFrame.VLine)
         separator2.setFixedWidth(1)
         separator2.setFixedHeight(28)
         separator2.setStyleSheet("background-color: #1e222d; border: none;")
+
+        # Candle Limit / Bars Selector Section
+        limit_section = QWidget()
+        limit_section.setStyleSheet("QWidget { border: none; }")
+        limit_layout = QHBoxLayout(limit_section)
+        limit_layout.setContentsMargins(0, 0, 0, 0)
+        limit_layout.setSpacing(8)
+
+        self.limit_label = QLabel("📊 Bars:")
+        self.limit_label.setStyleSheet("""
+            QLabel {
+                color: #ffffff;
+                font-weight: bold;
+                font-size: 14px;
+                padding: 0px;
+                border: none;
+            }
+        """)
+
+        self.limit_combo = QComboBox()
+        self.limit_combo.setFixedWidth(100)
+        self.limit_combo.setFixedHeight(36)
+        self.limit_combo.setStyleSheet("""
+            QComboBox {
+                background-color: #000000;
+                color: #ffffff;
+                border: 1px solid #2a2e39;
+                border-radius: 5px;
+                padding: 5px 10px;
+                font-size: 13px;
+                font-weight: bold;
+            }
+            QComboBox:hover {
+                border-color: #2962ff;
+                background-color: #0c0d10;
+            }
+            QComboBox::drop-down {
+                border: none;
+                width: 24px;
+            }
+            QComboBox::down-arrow {
+                image: none;
+                border-left: 5px solid transparent;
+                border-right: 5px solid transparent;
+                border-top: 6px solid #ffffff;
+                margin-right: 8px;
+            }
+            QComboBox QAbstractItemView {
+                background-color: #000000;
+                color: #ffffff;
+                border: 1px solid #2a2e39;
+                selection-background-color: #2962ff;
+                font-size: 13px;
+            }
+        """)
+        self.limit_combo.addItems(["All", "10000", "5000", "3000", "1000"])
+        self.limit_combo.setCurrentText("All")
+        self.limit_combo.currentTextChanged.connect(self._on_candle_limit_changed)
+
+        limit_layout.addWidget(self.limit_label)
+        limit_layout.addWidget(self.limit_combo)
+
+        # Separator 3
+        separator3 = QFrame()
+        separator3.setFrameShape(QFrame.VLine)
+        separator3.setFixedWidth(1)
+        separator3.setFixedHeight(28)
+        separator3.setStyleSheet("background-color: #1e222d; border: none;")
         
         # Button section
         button_section = QWidget()
@@ -362,6 +685,8 @@ class ChartWidget(QWidget):
         # Assemble toolbar
         toolbar_layout.addWidget(timeframe_section)
         toolbar_layout.addWidget(separator2)
+        toolbar_layout.addWidget(limit_section)
+        toolbar_layout.addWidget(separator3)
         toolbar_layout.addWidget(button_section)
         toolbar_layout.addItem(spacer)
         toolbar_layout.addWidget(status_section)
@@ -723,124 +1048,98 @@ class ChartWidget(QWidget):
         all_csv_files.sort()
         return matched_dirs[0], all_csv_files
 
+    def _on_candle_limit_changed(self, limit_text):
+        """User changed maximum candle display count"""
+        if limit_text == "All":
+            self.candle_limit = None
+        else:
+            try:
+                self.candle_limit = int(limit_text)
+            except ValueError:
+                self.candle_limit = None
+        if self.current_instrument and self.chart_ready:
+            self.load_instrument_data()
+
     def load_instrument_data(self):
-        """Load live OHLCV data from LIVED folder with dynamic multi-timeframe resampling"""
-        if not self.current_instrument or not self.data_directory:
+        """Asynchronously load all historical candles + today's intraday live candles"""
+        if not self.current_instrument:
             return
             
-        self.update_status(f"Loading {self.current_instrument} ({self.current_timeframe}) data...")
+        limit_desc = f"last {self.candle_limit:,} bars" if self.candle_limit else "all historical data"
+        self.update_status(f"Loading {self.current_instrument} ({self.current_timeframe} - {limit_desc})...")
         self.refresh_btn.setEnabled(False)
-        
-        QTimer.singleShot(0, self._execute_data_load)
 
-    def _execute_data_load(self):
-        """Execute loading historical candles and merging live ticks/candles to update chart"""
-        try:
-            # 1. Load historical candles from ChartDataService (DuckDB master / Parquet store)
-            historical_points = []
-            try:
-                if not hasattr(self, 'data_service') or not self.data_service:
-                    self.data_service = ChartDataService.get_instance()
+        # Abort previous loader thread if running
+        if self.loader_thread and self.loader_thread.isRunning():
+            self.loader_thread.abort()
+            self.loader_thread.wait(200)
 
-                inst_query = getattr(self, 'current_instrument_key', None) or self.current_instrument
-                pts, diag = self.data_service.get_candles(
-                    instrument=inst_query,
-                    timeframe=self.current_timeframe,
-                    limit=self.candle_limit
-                )
-                if pts:
-                    historical_points = pts
-            except Exception as hist_err:
-                print(f"[LiveChart] Notice: historical data query returned: {hist_err}")
-                historical_points = []
+        inst_key = getattr(self, 'current_instrument_key', None) or self.current_instrument
+        self.loader_thread = LiveChartDataLoaderThread(
+            service=self.data_service,
+            duckdb_store=self.duckdb_store,
+            instrument=self.current_instrument,
+            instrument_key=inst_key,
+            timeframe=self.current_timeframe,
+            limit=self.candle_limit,
+            data_directory=self.data_directory,
+            parent=self
+        )
+        self.loader_thread.data_ready.connect(self._on_chart_data_ready)
+        self.loader_thread.error_occurred.connect(self._on_chart_data_error)
+        self.loader_thread.start()
 
-            # 2. Query live candles from DuckDB live store or LIVED CSV fallback
-            live_df = None
-            if hasattr(self, 'duckdb_store') and self.duckdb_store:
-                inst_key = getattr(self, 'current_instrument_key', None) or self.current_instrument
-                try:
-                    live_df = self.duckdb_store.query_live_candles(
-                        instrument_key=inst_key,
-                        timeframe=self.current_timeframe,
-                        limit=self.candle_limit
-                    )
-                except Exception as db_err:
-                    live_df = None
+    def _on_chart_data_ready(self, chart_data, latest_candle, symbol, tf, diag):
+        """Slot invoked on Qt Main Thread when worker thread finishes loading"""
+        self.refresh_btn.setEnabled(True)
+        if symbol != self.current_instrument or tf != self.current_timeframe:
+            return  # Stale response from fast switching
 
-            # Fallback to LIVED CSV files if DuckDB live store is empty
-            if live_df is None or live_df.empty:
-                instrument_dir, csv_files = self._resolve_instrument_location(self.current_instrument)
-                if csv_files or instrument_dir:
-                    live_df = self._load_or_resample_lived_data(csv_files, self.current_timeframe)
-
-            live_points = self.prepare_chart_data(live_df) if (live_df is not None and not live_df.empty) else []
-
-            # 3. Merge Historical + Live Candles (Live candles take precedence and append seamlessly)
-            merged_map = {}
-            for pt in historical_points:
-                merged_map[int(pt['time'])] = pt
-
-            for pt in live_points:
-                merged_map[int(pt['time'])] = pt
-
-            chart_data = sorted(merged_map.values(), key=lambda x: x['time'])
-            if self.candle_limit and len(chart_data) > self.candle_limit:
-                chart_data = chart_data[-self.candle_limit:]
-
-            if not chart_data:
-                self.update_status(f"No historical or live data found for '{self.current_instrument}' (Waiting for live ticks)", error=False)
-                self._send_empty_chart()
-                self.data_loaded.emit(False)
-                return
-
+        if chart_data:
             self.update_chart_data(chart_data)
 
-            # Summary status indicator
-            hist_count = len(historical_points)
-            live_count = len(live_points)
-            parts = []
-            if hist_count > 0:
-                parts.append(f"{hist_count:,} hist")
-            if live_count > 0:
-                parts.append(f"{live_count:,} live")
-            breakdown = f" ({' + '.join(parts)})" if parts else ""
-            self.update_status(f"✅ {self.current_instrument} ({self.current_timeframe}): {len(chart_data):,} candles{breakdown}")
-
             # Update current candle tracker with the latest candle from data
-            last_point = chart_data[-1]
-            self.current_candle = {
-                'time': last_point['time'],
-                'open': float(last_point['open']),
-                'high': float(last_point['high']),
-                'low': float(last_point['low']),
-                'close': float(last_point['close']),
-                'volume': float(last_point.get('volume', 0))
-            }
-            self.current_candle_start_time = last_point['time']
+            if latest_candle:
+                self.current_candle = {
+                    'time': latest_candle['time'],
+                    'open': float(latest_candle['open']),
+                    'high': float(latest_candle['high']),
+                    'low': float(latest_candle['low']),
+                    'close': float(latest_candle['close']),
+                    'volume': float(latest_candle.get('volume', 0)),
+                    'ltp': float(latest_candle.get('close', 0))
+                }
+                self.current_candle_start_time = latest_candle['time']
 
-            # Update OHLC display panel from latest candle
-            self.open_value_label.setText(f"₹ {self.current_candle['open']:,.2f}")
-            self.high_value_label.setText(f"₹ {self.current_candle['high']:,.2f}")
-            self.low_value_label.setText(f"₹ {self.current_candle['low']:,.2f}")
-            self.close_value_label.setText(f"₹ {self.current_candle['close']:,.2f}")
-            self.volume_value_label.setText(f"{int(self.current_candle['volume']):,}")
-            self.ltp_value_label.setText(f"₹ {self.current_candle['close']:,.2f}")
+                # Update OHLC display panel from latest candle
+                self.open_value_label.setText(f"₹ {self.current_candle['open']:,.2f}")
+                self.high_value_label.setText(f"₹ {self.current_candle['high']:,.2f}")
+                self.low_value_label.setText(f"₹ {self.current_candle['low']:,.2f}")
+                self.close_value_label.setText(f"₹ {self.current_candle['close']:,.2f}")
+                self.volume_value_label.setText(f"{int(self.current_candle['volume']):,}")
+                self.ltp_value_label.setText(f"₹ {self.current_candle['close']:,.2f}")
 
-            if self.current_candle['open'] > 0:
-                change_pct = ((self.current_candle['close'] - self.current_candle['open']) / self.current_candle['open']) * 100
-                change_color = "#00D4AA" if change_pct >= 0 else "#FF4757"
-                change_sign = "+" if change_pct >= 0 else ""
-                self.change_value_label.setText(f"{change_sign}{change_pct:.2f}%")
-                self.change_value_label.setStyleSheet(f"color: {change_color}; font-size: 14px; font-weight: bold; font-family: monospace;")
+                if self.current_candle['open'] > 0:
+                    change_pct = ((self.current_candle['close'] - self.current_candle['open']) / self.current_candle['open']) * 100
+                    change_color = "#00D4AA" if change_pct >= 0 else "#FF4757"
+                    change_sign = "+" if change_pct >= 0 else ""
+                    self.change_value_label.setText(f"{change_sign}{change_pct:.2f}%")
+                    self.change_value_label.setStyleSheet(f"color: {change_color}; font-size: 14px; font-weight: bold; font-family: monospace;")
 
+            limit_info = f" [Last {self.candle_limit:,}]" if self.candle_limit else " [All Historical + Live]"
+            self.update_status(f"✅ {symbol} ({tf}): {len(chart_data):,} bars{limit_info}")
             self.data_loaded.emit(True)
-
-        except Exception as e:
-            self.update_status(f"Error loading data for {self.current_instrument}: {str(e)}", error=True)
+        else:
+            self.update_status(f"No historical or live data found for '{symbol}' (Waiting for live ticks)", error=False)
             self._send_empty_chart()
             self.data_loaded.emit(False)
-        finally:
-            self.refresh_btn.setEnabled(True)
+
+    def _on_chart_data_error(self, error_msg, symbol, tf):
+        """Slot invoked on query error"""
+        self.refresh_btn.setEnabled(True)
+        self.update_status(f"Error loading data for {symbol}: {error_msg}", error=True)
+        self._send_empty_chart()
+        self.data_loaded.emit(False)
 
     def _load_or_resample_lived_data(self, available_files, timeframe):
         """
@@ -977,7 +1276,7 @@ class ChartWidget(QWidget):
                 if hasattr(ts.dt, 'tz') and ts.dt.tz is not None:
                     utc_ts = ts.dt.tz_convert('UTC')
                 else:
-                    utc_ts = ts.dt.tz_localize('UTC')
+                    utc_ts = ts.dt.tz_localize('Asia/Kolkata').dt.tz_convert('UTC')
             else:
                 utc_ts = ts
                 
@@ -988,7 +1287,7 @@ class ChartWidget(QWidget):
                 df_work[col] = pd.to_numeric(df_work[col], errors='coerce')
                 
             if 'volume' in df_work.columns:
-                df_work['volume'] = pd.to_numeric(df_work[col], errors='coerce').fillna(0)
+                df_work['volume'] = pd.to_numeric(df_work['volume'], errors='coerce').fillna(0)
             else:
                 df_work['volume'] = 0
                 
@@ -999,18 +1298,24 @@ class ChartWidget(QWidget):
             if self.candle_limit and len(df_work) > self.candle_limit:
                 df_work = df_work.iloc[-self.candle_limit:]
                 
-            chart_data = []
-            for _, row in df_work.iterrows():
-                chart_data.append({
-                    'time': int(row['time']),
-                    'open': float(round(row['open'], 2)),
-                    'high': float(round(row['high'], 2)),
-                    'low': float(round(row['low'], 2)),
-                    'close': float(round(row['close'], 2)),
-                    'volume': float(row['volume'])
-                })
-                
-            return chart_data
+            times = df_work['time'].to_numpy(dtype='int64')
+            opens = np.round(df_work['open'].to_numpy(dtype='float64'), 2)
+            highs = np.round(df_work['high'].to_numpy(dtype='float64'), 2)
+            lows = np.round(df_work['low'].to_numpy(dtype='float64'), 2)
+            closes = np.round(df_work['close'].to_numpy(dtype='float64'), 2)
+            vols = df_work['volume'].to_numpy(dtype='float64')
+
+            return [
+                {
+                    'time': int(t),
+                    'open': float(o),
+                    'high': float(h),
+                    'low': float(l),
+                    'close': float(c),
+                    'volume': float(v)
+                }
+                for t, o, h, l, c, v in zip(times, opens, highs, lows, closes, vols)
+            ]
             
         except Exception as e:
             print(f"Error in prepare_chart_data: {e}")
@@ -1096,10 +1401,10 @@ class ChartWidget(QWidget):
             else:
                 volume = 0.0
                 
-            # Current UTC epoch seconds
-            current_timestamp = datetime.now(timezone.utc).timestamp()
-            timeframe_seconds = self.timeframe_seconds.get(self.current_timeframe, 60)
-            candle_start_time = int(current_timestamp - (current_timestamp % timeframe_seconds))
+            # Current IST time aligned to timeframe bucket
+            now_ist = datetime.now(IST)
+            bucket_dt = TimeframeAggregator.get_bucket_start(now_ist, self.current_timeframe)
+            candle_start_time = int(bucket_dt.astimezone(timezone.utc).timestamp())
             
             # Check if we need to create a new candle or update existing
             if (self.current_candle is None or 
@@ -1108,6 +1413,13 @@ class ChartWidget(QWidget):
                 # Finalize and send the previous candle if it exists
                 if self.current_candle is not None:
                     self.send_candle_to_chart(self.current_candle)
+                    if hasattr(self, 'duckdb_store') and self.duckdb_store and self.current_instrument_key:
+                        self.duckdb_store.upsert_live_candle(
+                            instrument_key=self.current_instrument_key,
+                            symbol=self.current_instrument or self.current_instrument_key,
+                            candle=self.current_candle,
+                            timeframe=self.current_timeframe
+                        )
                 
                 # Start new candle
                 self.current_candle = {
@@ -1116,10 +1428,18 @@ class ChartWidget(QWidget):
                     'high': ltp,
                     'low': ltp,
                     'close': ltp,
-                    'volume': volume
+                    'volume': volume,
+                    'ltp': ltp
                 }
                 self.current_candle_start_time = candle_start_time
                 self.send_candle_to_chart(self.current_candle)
+                if hasattr(self, 'duckdb_store') and self.duckdb_store and self.current_instrument_key:
+                    self.duckdb_store.upsert_live_candle(
+                        instrument_key=self.current_instrument_key,
+                        symbol=self.current_instrument or self.current_instrument_key,
+                        candle=self.current_candle,
+                        timeframe=self.current_timeframe
+                    )
             else:
                 # Update existing candle
                 if ltp > self.current_candle['high']:
@@ -1127,6 +1447,7 @@ class ChartWidget(QWidget):
                 if ltp < self.current_candle['low']:
                     self.current_candle['low'] = ltp
                 self.current_candle['close'] = ltp
+                self.current_candle['ltp'] = ltp
                 if volume:
                     self.current_candle['volume'] += volume
                     
@@ -1143,6 +1464,19 @@ class ChartWidget(QWidget):
                     data_json = json.dumps(chart_point)
                     js_code = f"if (typeof window.updateCurrentCandle === 'function') window.updateCurrentCandle({data_json});"
                     self.web.page().runJavaScript(js_code)
+
+                # Persist live candle to DuckDB (throttled to 1s for performance)
+                import time as _time
+                now_sec = _time.time()
+                if now_sec - getattr(self, 'last_candle_db_save', 0.0) >= 1.0:
+                    self.last_candle_db_save = now_sec
+                    if hasattr(self, 'duckdb_store') and self.duckdb_store and self.current_instrument_key:
+                        self.duckdb_store.upsert_live_candle(
+                            instrument_key=self.current_instrument_key,
+                            symbol=self.current_instrument or self.current_instrument_key,
+                            candle=self.current_candle,
+                            timeframe=self.current_timeframe
+                        )
             
             # Update OHLC display panel values
             if self.current_candle:

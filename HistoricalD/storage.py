@@ -516,10 +516,21 @@ class MarketDataStore:
 
             where_str = " AND ".join(where_clauses)
             order_dir = "ASC" if order.upper() == "ASC" else "DESC"
-            
-            sql = f"SELECT timestamp, open, high, low, close, volume, open_interest FROM {table} WHERE {where_str} ORDER BY timestamp {order_dir}"
             if limit and limit > 0:
-                sql += f" LIMIT {limit}"
+                if order.upper() == "ASC":
+                    sql = f"""
+                        SELECT * FROM (
+                            SELECT timestamp, open, high, low, close, volume, open_interest 
+                            FROM {table} 
+                            WHERE {where_str} 
+                            ORDER BY timestamp DESC 
+                            LIMIT {limit}
+                        ) sub ORDER BY timestamp ASC
+                    """
+                else:
+                    sql = f"SELECT timestamp, open, high, low, close, volume, open_interest FROM {table} WHERE {where_str} ORDER BY timestamp DESC LIMIT {limit}"
+            else:
+                sql = f"SELECT timestamp, open, high, low, close, volume, open_interest FROM {table} WHERE {where_str} ORDER BY timestamp {order_dir}"
 
             df = self.conn.execute(sql, params).df()
             if not df.empty:

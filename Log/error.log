@@ -364,3 +364,12 @@ AttributeError: 'MarketFeedUI' object has no attribute '_bg_init_tasks'
 [2026-09-13 14:52:49] [ERROR   ] [STDERR:Thread-1 (_save_thread_worker)] --- Logging error ---
 [2026-09-13 14:52:49] [ERROR   ] [STDERR:Thread-1 (_save_thread_worker)] --- Logging error ---
 [2026-09-13 14:52:49] [ERROR   ] [STDERR:Thread-1 (_save_thread_worker)] --- Logging error ---
+[2026-09-13 17:12:40] [CRITICAL] [root:MainThread] Uncaught Exception Detected:
+Traceback (most recent call last):
+  File "<string>", line 4, in <module>
+  File "D:\New folder\dhan patcher\TRADE\chart\chartlive.py", line 79, in <module>
+    class LiveChartDataLoaderThread(QThread):
+  File "D:\New folder\dhan patcher\TRADE\chart\chartlive.py", line 97, in LiveChartDataLoaderThread
+    instrument_key: Optional[str],
+                    ^^^^^^^^
+NameError: name 'Optional' is not defined

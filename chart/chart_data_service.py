@@ -13,6 +13,7 @@ from datetime import datetime, timezone, timedelta
 from typing import List, Dict, Optional, Tuple, Any, Union
 from collections import OrderedDict
 import pandas as pd
+import numpy as np
 
 # Ensure project root is on sys.path
 base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -140,10 +141,10 @@ class ChartDataService:
     def get_candles(
         self,
         instrument: str,
-        timeframe: str = "1m",
+        timeframe: str = "5m",
         start_time: Optional[Union[datetime, str]] = None,
         end_time: Optional[Union[datetime, str]] = None,
-        limit: Optional[int] = 5000,
+        limit: Optional[int] = None,
         use_parquet: bool = False
     ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
         """
@@ -280,16 +281,24 @@ class ChartDataService:
         if limit and len(df_work) > limit:
             df_work = df_work.iloc[-limit:]
 
-        chart_data = []
-        for _, row in df_work.iterrows():
-            chart_data.append({
-                'time': int(row['time']),
-                'open': float(round(row['open'], 2)),
-                'high': float(round(row['high'], 2)),
-                'low': float(round(row['low'], 2)),
-                'close': float(round(row['close'], 2)),
-                'volume': float(row['volume'])
-            })
+        times = df_work['time'].to_numpy(dtype='int64')
+        opens = np.round(df_work['open'].to_numpy(dtype='float64'), 2)
+        highs = np.round(df_work['high'].to_numpy(dtype='float64'), 2)
+        lows = np.round(df_work['low'].to_numpy(dtype='float64'), 2)
+        closes = np.round(df_work['close'].to_numpy(dtype='float64'), 2)
+        vols = df_work['volume'].to_numpy(dtype='float64')
+
+        chart_data = [
+            {
+                'time': int(t),
+                'open': float(o),
+                'high': float(h),
+                'low': float(l),
+                'close': float(c),
+                'volume': float(v)
+            }
+            for t, o, h, l, c, v in zip(times, opens, highs, lows, closes, vols)
+        ]
 
         return chart_data
 

@@ -93,7 +93,7 @@ class ChartWidget(QWidget):
         self.data_service = ChartDataService.get_instance()
         self.loader_thread: Optional[ChartDataLoaderThread] = None
         
-        self.current_timeframe = "1m"
+        self.current_timeframe = "5m"
         self.current_instrument = None
         self.current_instrument_key = None
         self.candle_limit = 5000

@@ -490,18 +490,25 @@ class LiveDuckDBStore:
         timeframe: str = "1m",
         start_time: Optional[Union[datetime, str]] = None,
         end_time: Optional[Union[datetime, str]] = None,
-        limit: Optional[int] = 2000
+        limit: Optional[int] = 2000,
+        only_today: bool = True
     ) -> pd.DataFrame:
         """
-        Query live candles from DuckDB for today and yesterday with dynamic SQL resampling.
+        Query live candles from DuckDB for today with dynamic SQL resampling.
+        Strictly filters to current day when only_today=True.
         """
         with self._lock:
             where_clauses = ["instrument_key = ?"]
             params = [instrument_key]
 
-            if start_time:
+            if only_today and not start_time:
+                today_start = datetime.now(IST).replace(hour=0, minute=0, second=0, microsecond=0)
+                where_clauses.append("timestamp >= ?")
+                params.append(today_start)
+            elif start_time:
                 where_clauses.append("timestamp >= ?")
                 params.append(start_time)
+
             if end_time:
                 where_clauses.append("timestamp <= ?")
                 params.append(end_time)
@@ -520,37 +527,49 @@ class LiveDuckDBStore:
                     sql += f" LIMIT {limit}"
                 df = self.conn.execute(sql, params).df()
             else:
-                # Multi-timeframe SQL bucket aggregation
-                tf_map = {
-                    "3m": "time_bucket(INTERVAL '3 minutes', timestamp)",
-                    "5m": "time_bucket(INTERVAL '5 minutes', timestamp)",
-                    "10m": "time_bucket(INTERVAL '10 minutes', timestamp)",
-                    "15m": "time_bucket(INTERVAL '15 minutes', timestamp)",
-                    "30m": "time_bucket(INTERVAL '30 minutes', timestamp)",
-                    "1h": "date_trunc('hour', timestamp)",
-                    "1d": "date_trunc('day', timestamp)"
-                }
-                bucket_expr = tf_map.get(tf_norm, "time_bucket(INTERVAL '5 minutes', timestamp)")
-
-                sql = f"""
-                    SELECT 
-                        {bucket_expr} AS timestamp,
-                        first(open ORDER BY timestamp ASC) AS open,
-                        max(high) AS high,
-                        min(low) AS low,
-                        last(close ORDER BY timestamp ASC) AS close,
-                        sum(volume) AS volume,
-                        last(oi ORDER BY timestamp ASC) AS oi,
-                        last(ltp ORDER BY timestamp ASC) AS ltp,
-                        last(received_at ORDER BY timestamp ASC) AS received_at
+                # First check if candles exist for this specific timeframe interval directly
+                direct_sql = f"""
+                    SELECT timestamp, open, high, low, close, volume, oi, ltp, received_at
                     FROM live_chart_data
-                    WHERE {where_str}
-                    GROUP BY 1
+                    WHERE {where_str} AND interval = ?
                     ORDER BY timestamp ASC
                 """
                 if limit and limit > 0:
-                    sql += f" LIMIT {limit}"
-                df = self.conn.execute(sql, params).df()
+                    direct_sql += f" LIMIT {limit}"
+                df = self.conn.execute(direct_sql, params + [timeframe]).df()
+
+                if df.empty:
+                    # Multi-timeframe SQL bucket aggregation from 1m ticks
+                    tf_map = {
+                        "3m": "time_bucket(INTERVAL '3 minutes', timestamp)",
+                        "5m": "time_bucket(INTERVAL '5 minutes', timestamp)",
+                        "10m": "time_bucket(INTERVAL '10 minutes', timestamp)",
+                        "15m": "time_bucket(INTERVAL '15 minutes', timestamp)",
+                        "30m": "time_bucket(INTERVAL '30 minutes', timestamp)",
+                        "1h": "date_trunc('hour', timestamp)",
+                        "1d": "date_trunc('day', timestamp)"
+                    }
+                    bucket_expr = tf_map.get(tf_norm, "time_bucket(INTERVAL '5 minutes', timestamp)")
+
+                    sql = f"""
+                        SELECT 
+                            {bucket_expr} AS timestamp,
+                            first(open ORDER BY timestamp ASC) AS open,
+                            max(high) AS high,
+                            min(low) AS low,
+                            last(close ORDER BY timestamp ASC) AS close,
+                            sum(volume) AS volume,
+                            last(oi ORDER BY timestamp ASC) AS oi,
+                            last(ltp ORDER BY timestamp ASC) AS ltp,
+                            last(received_at ORDER BY timestamp ASC) AS received_at
+                        FROM live_chart_data
+                        WHERE {where_str}
+                        GROUP BY 1
+                        ORDER BY timestamp ASC
+                    """
+                    if limit and limit > 0:
+                        sql += f" LIMIT {limit}"
+                    df = self.conn.execute(sql, params).df()
 
             if not df.empty and "timestamp" in df.columns:
                 df["timestamp"] = pd.to_datetime(df["timestamp"])
@@ -560,6 +579,97 @@ class LiveDuckDBStore:
                     df["timestamp"] = df["timestamp"].dt.tz_convert("Asia/Kolkata")
 
             return df
+
+    def upsert_live_candle(
+        self,
+        instrument_key: str,
+        symbol: str,
+        candle: Dict[str, Any],
+        timeframe: str = "1m"
+    ) -> bool:
+        """
+        Upsert a real-time live candle for a specific timeframe into live_chart_data table.
+        """
+        if self.read_only or not candle:
+            return False
+
+        now_ist = datetime.now(IST)
+        t_val = candle.get("time")
+        if isinstance(t_val, (int, float)):
+            num_ts = float(t_val)
+            if num_ts > 10**11:
+                dt = datetime.fromtimestamp(num_ts / 1000, tz=timezone.utc).astimezone(IST)
+            elif num_ts > 10**8:
+                dt = datetime.fromtimestamp(num_ts, tz=timezone.utc).astimezone(IST)
+            else:
+                dt = now_ist
+        elif isinstance(t_val, datetime):
+            dt = t_val.astimezone(IST) if t_val.tzinfo else t_val.replace(tzinfo=IST)
+        else:
+            dt = now_ist
+
+        trade_date = dt.date()
+        open_val = float(candle.get("open", 0.0) or 0.0)
+        high_val = float(candle.get("high", open_val) or open_val)
+        low_val = float(candle.get("low", open_val) or open_val)
+        close_val = float(candle.get("close", open_val) or open_val)
+        volume_val = float(candle.get("volume", 0.0) or 0.0)
+        ltp_val = float(candle.get("ltp", close_val) or close_val)
+        interval = str(timeframe)
+
+        row_df = pd.DataFrame([{
+            "instrument_key": str(instrument_key),
+            "symbol": str(symbol),
+            "timestamp": dt,
+            "trade_date": trade_date,
+            "interval": interval,
+            "open": open_val,
+            "high": high_val,
+            "low": low_val,
+            "close": close_val,
+            "volume": volume_val,
+            "ltp": ltp_val,
+            "ltq": 0,
+            "cp": 0.0,
+            "oi": 0,
+            "atp": 0.0,
+            "vtt": 0,
+            "iv": 0.0,
+            "best_bid": None,
+            "best_ask": None,
+            "bid_qty": None,
+            "ask_qty": None,
+            "received_at": now_ist
+        }])
+
+        with self._lock:
+            try:
+                self.conn.register("tmp_candle_upsert", row_df)
+                self.conn.execute("""
+                    INSERT INTO live_chart_data (
+                        instrument_key, symbol, timestamp, trade_date, interval,
+                        open, high, low, close, volume, ltp, ltq, cp, oi, atp, vtt, iv,
+                        best_bid, best_ask, bid_qty, ask_qty, received_at
+                    )
+                    SELECT 
+                        instrument_key, symbol, timestamp, trade_date, interval,
+                        open, high, low, close, volume, ltp, ltq, cp, oi, atp, vtt, iv,
+                        best_bid, best_ask, bid_qty, ask_qty, received_at
+                    FROM tmp_candle_upsert
+                    ON CONFLICT (instrument_key, timestamp, interval) DO UPDATE SET
+                        high = GREATEST(live_chart_data.high, EXCLUDED.high),
+                        low = LEAST(live_chart_data.low, EXCLUDED.low),
+                        close = EXCLUDED.close,
+                        volume = EXCLUDED.volume,
+                        ltp = EXCLUDED.ltp,
+                        received_at = EXCLUDED.received_at;
+                """)
+                self.conn.unregister("tmp_candle_upsert")
+                return True
+            except Exception as e:
+                import logging
+                logging.error(f"Error upserting live candle into DuckDB: {e}")
+                return False
 
     def get_latest_market_depth(self, instrument_key: str) -> Optional[Dict[str, Any]]:
         """

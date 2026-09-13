@@ -11,13 +11,13 @@ export const App: React.FC = () => {
   const [hoverData, setHoverData] = useState<HoverData | null>(null);
   const [latestData, setLatestData] = useState<HoverData | null>(null);
   const [isLive, setIsLive] = useState<boolean>(true);
-  const [activeTimeframe, setActiveTimeframe] = useState<string>('1m');
+  const [activeTimeframe, setActiveTimeframe] = useState<string>('5m');
   const [noData, setNoData] = useState<boolean>(false);
   const [noDataMessage, setNoDataMessage] = useState<string>('');
   const [symbolMeta, setSymbolMeta] = useState<SymbolMeta>({
     symbol: 'Select Instrument',
     fullName: 'Historical & Live Market Feed',
-    timeframe: '1m',
+    timeframe: '5m',
     exchange: 'NSE',
     lastDayClose: 0,
   });
