@@ -1,0 +1,10 @@
+^D:\NEW FOLDER\DHAN PATCHER\TRADE\CPP\BUILD\CMAKEFILES\FD2BD560005A8E8CE512A2467A84A824\GENERATE.STAMP.RULE
+setlocal
+"C:\Program Files\CMake\bin\cmake.exe" "-SD:/New folder/dhan patcher/TRADE/cpp" "-BD:/New folder/dhan patcher/TRADE/cpp/build" --check-stamp-list CMakeFiles/generate.stamp.list --vs-solution-file "D:/New folder/dhan patcher/TRADE/cpp/build/HistoricalEngine.sln"
+if %errorlevel% neq 0 goto :cmEnd
+:cmEnd
+endlocal & call :cmErrorLevel %errorlevel% & goto :cmDone
+:cmErrorLevel
+exit /b %1
+:cmDone
+if %errorlevel% neq 0 goto :VCEnd

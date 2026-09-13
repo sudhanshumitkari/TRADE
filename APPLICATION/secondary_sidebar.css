@@ -1,0 +1,213 @@
+/* APPLICATION/secondary_sidebar.css */
+/* =============================================================================
+   SECONDARY LEFT SIDEBAR - ENLARGED HIGH-VISIBILITY EDITION
+   ============================================================================= */
+
+:root {
+    --tv-bg-main: transparent;
+    --tv-bg-sidebar: transparent;
+    --tv-border-color: #222222;
+    --tv-icon-color: #ffffff;
+    --tv-icon-hover: #ffffff;
+    --tv-btn-hover-bg: transparent;
+    --tv-btn-active-bg: transparent;
+    --tv-accent-white: #ffffff;
+    --tv-text-color: #ffffff;
+}
+
+body {
+    margin: 0;
+    padding: 0;
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+    background-color: #000000;
+    color: #ffffff;
+    display: flex;
+    height: 100vh;
+    overflow: hidden;
+}
+
+/* Enlarged Secondary Sidebar Container */
+.tv-secondary-sidebar {
+    width: 60px;
+    height: 100vh;
+    background-color: transparent;
+    border-right: 2px solid #222222;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 10px 0;
+    box-sizing: border-box;
+    z-index: 100;
+    user-select: none;
+    overflow-y: auto;
+    scrollbar-width: none;
+}
+
+.tv-secondary-sidebar::-webkit-scrollbar {
+    display: none;
+}
+
+/* Large Tool Buttons with Transparent Background */
+.tv-tool-btn {
+    position: relative;
+    width: 48px;
+    height: 48px;
+    background: transparent !important;
+    background-color: transparent !important;
+    border: 2px solid transparent;
+    border-radius: 6px;
+    margin: 3px 0;
+    padding: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    color: #ffffff;
+    transition: border-color 0.15s ease;
+    outline: none;
+}
+
+.tv-tool-btn:hover {
+    background: transparent !important;
+    background-color: transparent !important;
+    border-color: #888888;
+}
+
+.tv-tool-btn:active {
+    background: transparent !important;
+    background-color: transparent !important;
+    border-color: #ffffff;
+}
+
+/* Active State */
+.tv-tool-btn.active {
+    background: transparent !important;
+    background-color: transparent !important;
+    border-color: #ffffff;
+    color: #ffffff;
+}
+
+/* Large Icon Container */
+.tv-tool-icon {
+    width: 30px;
+    height: 30px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: transparent !important;
+    color: #ffffff;
+}
+
+.tv-tool-icon svg {
+    width: 100%;
+    height: 100%;
+    stroke: #ffffff;
+    color: #ffffff;
+    stroke-width: 2.2;
+    background: transparent !important;
+}
+
+/* Sub-menu Arrow Indicator */
+.tv-tool-arrow {
+    position: absolute;
+    right: 3px;
+    bottom: 3px;
+    font-size: 11px;
+    line-height: 10px;
+    color: #ffffff;
+    pointer-events: none;
+}
+
+/* Separator Line */
+.tv-tool-separator {
+    width: 36px;
+    height: 2px;
+    background-color: #333333;
+    margin: 6px 0;
+}
+
+/* Application Page / Modal Popup */
+.tv-app-page-modal {
+    position: fixed;
+    top: 0;
+    left: 0;
+    width: 100vw;
+    height: 100vh;
+    background: rgba(0, 0, 0, 0.85);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    z-index: 1000;
+}
+
+.tv-modal-content {
+    background-color: #000000;
+    border: 1px solid #ffffff;
+    border-radius: 6px;
+    width: 650px;
+    max-width: 90%;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.9);
+    overflow: hidden;
+    color: #ffffff;
+}
+
+.tv-modal-header {
+    background-color: #000000;
+    padding: 16px 24px;
+    border-bottom: 1px solid #222222;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+}
+
+.tv-modal-header h3 {
+    margin: 0;
+    font-size: 18px;
+    color: #ffffff;
+}
+
+.tv-modal-close {
+    background: transparent;
+    border: none;
+    color: #ffffff;
+    font-size: 24px;
+    cursor: pointer;
+}
+.tv-modal-close:hover {
+    color: #cccccc;
+}
+
+.tv-modal-body {
+    padding: 24px;
+    color: #ffffff;
+    font-size: 14px;
+}
+
+.tv-modal-card {
+    background-color: transparent;
+    border: 1px solid #222222;
+    border-radius: 4px;
+    padding: 14px;
+    margin-top: 15px;
+}
+
+.tv-modal-footer {
+    padding: 14px 24px;
+    background-color: #000000;
+    border-top: 1px solid #222222;
+    text-align: right;
+}
+
+.tv-btn-primary {
+    background-color: transparent;
+    color: #ffffff;
+    border: 1px solid #ffffff;
+    padding: 10px 22px;
+    border-radius: 4px;
+    font-weight: 600;
+    font-size: 14px;
+    cursor: pointer;
+}
+.tv-btn-primary:hover {
+    background-color: #222222;
+}

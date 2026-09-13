@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Trading Platform - Secondary Left Sidebar (Black & White)</title>
+    <link rel="stylesheet" href="secondary_sidebar.css">
+    <style>
+        * {
+            box-sizing: border-box;
+        }
+        body {
+            background-color: #000000;
+            color: #ffffff;
+        }
+        .main-app-container {
+            display: flex;
+            width: 100vw;
+            height: 100vh;
+            background-color: #000000;
+        }
+        .main-content-area {
+            flex: 1;
+            padding: 30px;
+            background-color: #000000;
+            display: flex;
+            flex-direction: column;
+        }
+        .app-header {
+            font-size: 22px;
+            font-weight: 700;
+            margin-bottom: 8px;
+            color: #ffffff;
+        }
+        .app-sub {
+            color: #ffffff;
+            margin-bottom: 24px;
+            font-size: 14px;
+            opacity: 0.85;
+        }
+        .chart-mockup {
+            flex: 1;
+            background: #000000;
+            border: 1px solid #333333;
+            border-radius: 4px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            color: #ffffff;
+            font-size: 18px;
+            font-weight: 600;
+        }
+    </style>
+</head>
+<body>
+    <div class="main-app-container">
+        <!-- 1. Left Secondary Sidebar (Black background & White icons) -->
+        <div id="secondary-left-sidebar"></div>
+
+        <!-- 2. Main Software Page -->
+        <div class="main-content-area">
+            <div class="app-header">Main Software Page</div>
+            <div class="app-sub">Black background, white icons, white text. Click any icon on the left sidebar to open its application sub-page.</div>
+            <div class="chart-mockup">
+                Main Software / Workspace Area
+            </div>
+        </div>
+    </div>
+
+    <!-- Include Sidebar Script -->
+    <script src="secondary_sidebar.js"></script>
+    <script>
+        const sidebar = new SecondarySidebar({
+            containerId: 'secondary-left-sidebar',
+            onOpenPage: function(toolId, toolName) {
+                sidebar.defaultOpenPageHandler(toolId, toolName);
+            }
+        });
+    </script>
+</body>
+</html>

@@ -1,0 +1,40 @@
+{
+  "historical": {
+    "base_unit": "minutes",
+    "base_interval": 1,
+    "default_start_date": "2022-01-01",
+    "timezone": "Asia/Kolkata",
+    "timeframes": ["5m", "10m", "15m", "30m", "1h", "1D", "1mo"],
+    "chunk_months": 1
+  },
+  "workers": {
+    "num_workers": 10,
+    "max_workers": 16,
+    "queue_timeout_seconds": 2
+  },
+  "rate_limit": {
+    "requests_per_second": 25,
+    "requests_per_minute": 1200,
+    "requests_per_30_minutes": 36000,
+    "cooldown_on_429_seconds": 3.0
+  },
+  "retry": {
+    "max_attempts": 5,
+    "initial_delay_ms": 500,
+    "max_delay_ms": 30000,
+    "backoff_multiplier": 2.0,
+    "jitter_factor": 0.25
+  },
+  "storage": {
+    "data_dir": "D:\\DATA",
+    "db_filename": "market_data.duckdb",
+    "sync_csv": false,
+    "sync_parquet": true,
+    "batch_size": 2000
+  },
+  "validation": {
+    "strict_ohlc": true,
+    "filter_zero_volume": false
+  }
+}
+

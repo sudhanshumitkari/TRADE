@@ -1,0 +1,4 @@
+D:/New folder/dhan patcher/TRADE/cpp/build/CMakeFiles/historical_engine_lib.dir
+D:/New folder/dhan patcher/TRADE/cpp/build/CMakeFiles/historical_engine_cli.dir
+D:/New folder/dhan patcher/TRADE/cpp/build/CMakeFiles/ALL_BUILD.dir
+D:/New folder/dhan patcher/TRADE/cpp/build/CMakeFiles/ZERO_CHECK.dir
