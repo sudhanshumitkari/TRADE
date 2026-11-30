@@ -1,0 +1,25 @@
+# Environment & secret files
+.env
+.env.*
+*.env
+config/.env
+Backup/AUTH/.env
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+
+# Node / Frontend
+node_modules/
+
+# Build & Logs
+build/
+Log/*.log
+*.log
+
+# Scratch
+scratch/
